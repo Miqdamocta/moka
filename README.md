@@ -168,6 +168,44 @@ Routing tetap satu request pada satu waktu (bukan paralel). Prompt panjang
 otomatis pindah ke cloud, jadi kualitas tidak dibatasi 0.5B — tetapi berarti
 keluar dari perangkat.
 
+## MCP
+
+`python -m moka.mcp` menjalankan server MCP (stdio, stdlib saja). Saat start ia
+memanggil `moka.ensure()`, jadi server lokal ikut hidup ketika OpenCode dibuka.
+
+Tool yang tersedia:
+
+| Tool | Fungsi |
+|---|---|
+| `moka_ask` | tanya model lokal (`instruct`/`coder`, `max_tokens`) |
+| `moka_status` | cek endpoint 8081/8082/8090/20128 |
+| `moka_stop` | matikan server lokal + router |
+
+Daftarkan di `~/.config/opencode/opencode.json`:
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "moka": {
+        "type": "local",
+        "command": ["python3", "-m", "moka.mcp"],
+        "environment": {
+          "PYTHONPATH": "/data/data/com.termux/files/home/moka"
+        },
+        "cwd": "~",
+        "protocol": "legacy",
+        "pool": true
+      }
+    }
+  }
+}
+```
+
+`protocol: legacy` menghindari probe protokol baru, `pool: true` membuat satu
+koneksi dipakai semua project. Matikan `ensure()` saat start dengan
+`MOKA_MCP_ENSURE=0`.
+
 ## Auto-startup
 
 - **Termux:Boot**: `~/.termux/boot/start-moka.sh` menyalakan dua server
