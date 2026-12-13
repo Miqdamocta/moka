@@ -24,7 +24,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .client import ALIASES, LEGACY_ALIASES, PORTS, _env
+from .client import ALIASES, LEGACY_ALIASES, PORTS, _env, _port_open, ensure_model
 
 ROUTER_PORT = int(_env("ROUTER_PORT", "8090"))
 
@@ -251,6 +251,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": {"message": f"unknown local model: {model}"}})
                 return
             port = PORTS[model]
+            if not _port_open(port):
+                try:
+                    ensure_model(model)
+                except Exception:
+                    pass
             payload["model"] = ALIASES.get(model, model)
             body = json.dumps(payload).encode()
             try:

@@ -87,6 +87,9 @@ didukung.
 - Jika model yang diminta berbeda, server di-restart otomatis.
 - PID di `/tmp/moka_<port>.pid`, log di `/tmp/moka_<port>.log`.
   PID lama `qwenlib_<port>.pid` masih dibaca dan dimatikan oleh `moka --stop`.
+- **Coder bersifat lazy**: `moka --ensure` hanya menyalakan instruct + router.
+  Router menyalakan coder saat request kode pertama (~14 detik), lalu tetap
+  hidup. Set `MOKA_ENSURE_CODER=1` untuk memuat keduanya sejak awal.
 - Histori `Chat` dipangkas otomatis agar muat dalam `MOKA_CTX`.
 
 ## Catatan performa
@@ -126,7 +129,7 @@ Provider OpenCode:
 | Provider | Model | baseURL |
 |---|---|---|
 | `moka-local` | `instruct` | `http://127.0.0.1:8081/v1` |
-| `moka-coder` | `coder` | `http://127.0.0.1:8082/v1` |
+| `moka-coder` | `coder` | `http://127.0.0.1:8090/v1` (router, lazy) |
 | `moka-auto` | `moka`, `econome` | `http://127.0.0.1:8090/v1` |
 
 ```bash
@@ -208,9 +211,9 @@ koneksi dipakai semua project. Matikan `ensure()` saat start dengan
 
 ## Auto-startup
 
-- **Termux:Boot**: `~/.termux/boot/start-moka.sh` menyalakan dua server
-  langsung dari sisi Termux (`taskset -c 6,7`, `-t 1`, `--prio -1`, ctx 8192)
-  lalu memanggil `moka --ensure` untuk router.
+- **Termux:Boot**: `~/.termux/boot/start-moka.sh` menyalakan server instruct
+  (`taskset -c 6,7`, `-t 1`, `--prio -1`, ctx 8192) lalu memanggil
+  `moka --ensure` untuk router. Coder menyala saat dibutuhkan.
 - **Saat Termux dibuka**: hook `moka --ensure` di `~/.bashrc` dan
   `~/.config/fish/config.fish` (sebelum auto-login proot).
 - Log boot di `~/.moka-server/`.
@@ -233,3 +236,29 @@ moka --status
 | `qwen-instruct`, `qwen-coder` | `moka-instruct`, `moka-coder` (diterima router) |
 | `QWEN_*` env | `MOKA_*` (fallback otomatis) |
 | `qwenlib_<port>.pid` | `moka_<port>.pid` (dibaca saat `--stop`) |
+
+## Hemat resource (hasil ukur)
+
+Diukur di perangkat ini, kondisi tidak throttle:
+
+| Percobaan | Hasil |
+|---|---|
+| Playwright MCP + Chrome headless | ~700 MB RAM, ~30% CPU terus-menerus |
+| Playwright MCP dimatikan | resource itu hilang total |
+| `--flash-attn on` | tidak ada perubahan (13.87 vs 13.93 t/s prefill) |
+| Flash attention + KV `q8_0` | hemat 45 MB, tapi 15% lebih lambat |
+| Coder lazy | hemat ~440 MB saat tidak dipakai |
+
+Keputusan yang dipakai:
+
+1. **Playwright MCP `disabled: true`** — Chrome headless adalah pemborosan
+   terbesar dan tidak dipakai untuk tugas model. Nyalakan hanya saat butuh
+   browsing (`~/moka-stack/playwright.sh on`, lalu `off`).
+2. **Coder lazy** — instruksi/prompt teks tetap instan; request kode pertama
+   menunggu ~14 detik, sesudahnya normal.
+3. **Tanpa flag GPU/FA/KV quant** — tidak ada keuntungan di CPU ini.
+4. **`-t 1` + `--prio -1` + pin `6,7`** tetap basis, karena 2 thread hanya
+   ~20–30% lebih boros CPU dengan kecepatan hampir sama.
+
+Untuk keperluan benchmark, `--status` menampilkan coder sebagai `lazy` bila
+memang belum dinyalakan.

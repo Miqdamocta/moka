@@ -21,7 +21,7 @@ MOKA_THREADS (legacy QWEN_CPUS / QWEN_THREADS still work).
 
 from .client import (
     ALIASES, LEGACY_ALIASES, PORTS, Chat, MokaError, Server, ask, ensure,
-    serve, stop,
+    ensure_model, serve, stop,
 )
 
 # legacy names
@@ -29,6 +29,6 @@ QwenError = MokaError
 
 __all__ = [
     "ask", "Chat", "Server", "MokaError", "QwenError", "ensure", "serve",
-    "stop", "ALIASES", "LEGACY_ALIASES", "PORTS",
+    "stop", "ensure_model", "ALIASES", "LEGACY_ALIASES", "PORTS",
 ]
 __version__ = "0.2.0"

@@ -470,6 +470,27 @@ def _spawn_cloud() -> bool:
         return True
 
 
+def ensure_model(model: str, ctx: int = 8192, wait: float = 90) -> bool:
+    """Start one model server if it is not up, then wait until healthy.
+
+    Returns True when a process was spawned.
+    """
+    if model not in PORTS:
+        raise MokaError(f"unknown model: {model}")
+    srv = Server(model=model, ctx=ctx, port=PORTS[model])
+    if srv._healthy() and srv._serving_our_model():
+        return False
+    started = srv.spawn()
+    srv.proc = None  # keep it alive after this process exits
+    if started:
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            if srv._healthy():
+                break
+            time.sleep(0.5)
+    return started
+
+
 def ensure(ctx: int = 8192) -> list[str]:
     """Start any model server that is down (without waiting).
 
@@ -477,8 +498,13 @@ def ensure(ctx: int = 8192) -> list[str]:
     Returns the list of models that were started.
     """
     started: list[str] = []
-    for model, port in PORTS.items():
-        srv = Server(model=model, ctx=ctx, port=port)
+    # The coder server is lazy by default: the router starts it on the first
+    # coding request. Set MOKA_ENSURE_CODER=1 to load both eagerly.
+    models = list(PORTS)
+    if _env("ENSURE_CODER", "0") != "1":
+        models = ["instruct"]
+    for model in models:
+        srv = Server(model=model, ctx=ctx, port=PORTS[model])
         if srv.spawn():
             srv.proc = None  # keep it alive after this process exits
             started.append(model)

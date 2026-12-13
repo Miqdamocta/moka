@@ -55,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.status:
-        from .client import ALIASES, PORTS, Server
+        from .client import ALIASES, PORTS, Server, _env
         for model, port in PORTS.items():
             srv = Server(model=model, port=port)
             pid = srv._recorded_pid()
@@ -67,6 +67,9 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception:
                     names = []
                 detail = ", ".join(names) or "-"
+            elif model == "coder" and _env("ENSURE_CODER", "0") != "1":
+                state = "lazy"
+                detail = "starts on first request"
             elif alive:
                 state = "loading"
                 detail = f"pid {pid}"
