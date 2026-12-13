@@ -1,7 +1,10 @@
-# qwenlib
+# moka
 
-Klien lokal untuk **Qwen2.5 0.5B** (Instruct & Coder) lewat `llama-server`,
-dioptimalkan untuk perangkat ini (2 core besar + 2 thread).
+Klien lokal + router untuk model **Qwen 2.5 0.5B** (Instruct & Coder) lewat
+`llama-server`, dioptimalkan untuk perangkat ini (2 core besar, 1 thread).
+
+Nama proyeknya **moka**; Qwen adalah nama model milik Alibaba (Apache-2.0) dan
+hanya disebut untuk menjelaskan model yang dijalankan.
 
 Tanpa dependensi eksternal — hanya Python standard library.
 
@@ -11,34 +14,27 @@ Tidak perlu `pip install` (Python sistem diblokir PEP 668). Cukup tambahkan
 ke `PYTHONPATH`:
 
 ```bash
-export PYTHONPATH="$HOME/qwenlib${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$HOME/moka${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
-Sudah otomatis dimuat oleh `~/.config/qwen-aliases.sh` (dipakai bash/zsh),
-dan `qwen` tersedia sebagai fungsi di fish.
+Sudah otomatis dimuat oleh `~/.config/moka-aliases.sh` (bash/zsh), dan `moka`
+tersedia sebagai fungsi di fish.
 
 ## API
 
 ```python
-from qwenlib import ask, Chat, stop
+from moka import ask, Chat, stop
 
-# sekali tanya
 print(ask("Tulis regex untuk email", model="coder", max_tokens=96))
-
-# streaming
 ask("Ringkas: ...", stream=True)
 
-# percakapan multi-turn
 bot = Chat(model="instruct", system="Jawab singkat dalam bahasa Indonesia.")
 print(bot.send("Namaku Moka."))
 print(bot.send("Siapa namaku?"))
 bot.stop()
 
-# matikan server
 stop()
 ```
-
-### Parameter penting
 
 | Parameter | Default | Keterangan |
 |---|---|---|
@@ -48,41 +44,50 @@ stop()
 | `system` | `None` | system prompt |
 | `stream` | `False` | cetak token bertahap |
 
-Sampling memakai `top_p=0.9` dan `repeat_penalty=1.15` untuk menekan repetisi.
+Sampling: `top_p=0.9`, `repeat_penalty=1.15`.
 
 ## CLI
 
 ```bash
-qwen "Tulis regex email" -m coder
-qwen "Ringkas teks ini" --stream
-qwen --chat -m coder          # mode percakapan
-qwen --stop                   # matikan server
+moka "Tulis regex email" -m coder
+moka "Ringkas teks ini" --stream
+moka --chat -m coder
+moka --status
+moka --stop
 ```
 
 Opsi: `-m/--model`, `-n/--max-tokens`, `-t/--temperature`, `-s/--system`,
-`--stream`, `--chat`, `--stop`.
+`--stream`, `--chat`, `--stop`, `--status`, `--ensure`, `--serve`, `--router`.
+
+`qwen` tetap tersedia sebagai shim dan menjalankan perintah yang sama.
 
 ## Environment
 
+Semua variabel menerima prefiks **`MOKA_`**; prefiks lama `QWEN_` masih
+didukung.
+
 | Variabel | Default | Fungsi |
 |---|---|---|
-| `QWEN_PORT` | `8081` | port server |
-| `QWEN_CTX` | `1024` | context size |
-| `QWEN_THREADS` | `1` | jumlah thread (hemat CPU) |
-| `QWEN_PRIO` | `-1` | prioritas proses (`--prio`, -1 = low) |
-| `QWEN_CPUS` | `6,7` | pinning core (`taskset`) |
-| `QWEN_MODEL_DIR` | `~/models` | lokasi file `.gguf` |
-| `QWEN_TIMEOUT` | `180` | timeout request (detik) |
-| `QWEN_REPEAT_PENALTY` | `1.15` | penalti repetisi |
-| `QWEN_TOP_P` | `0.9` | nucleus sampling |
+| `MOKA_PORT` | `8081` | port server |
+| `MOKA_CTX` | `1024` | context size |
+| `MOKA_THREADS` | `1` | jumlah thread (hemat CPU) |
+| `MOKA_PRIO` | `-1` | prioritas proses (`--prio`, -1 = low) |
+| `MOKA_CPUS` | `6,7` | pinning core (`taskset`) |
+| `MOKA_MODEL_DIR` | `~/models` | lokasi file `.gguf` |
+| `MOKA_TIMEOUT` | `180` | timeout request (detik) |
+| `MOKA_REPEAT_PENALTY` | `1.15` | penalti repetisi |
+| `MOKA_TOP_P` | `0.9` | nucleus sampling |
+| `MOKA_ROUTER_PORT` | `8090` | port router |
+| `MOKA_CLOUD_URL` | `http://127.0.0.1:20128/v1` | gateway 9router |
+| `MOKA_ECONOME_LOCAL_TOKENS` | `1800` | ambang prompt lokal → cloud |
 
 ## Cara kerja
 
 - Server dijalankan malas (lazy) saat panggilan pertama, lalu dipakai ulang.
 - Jika model yang diminta berbeda, server di-restart otomatis.
-- PID dicatat di `/tmp/qwenlib_<port>.pid`, log di `/tmp/qwenlib_<port>.log`.
-- Histori `Chat` dipangkas otomatis agar muat dalam `QWEN_CTX`.
-- Server berjalan di background; panggil `stop()` / `qwen --stop` untuk mematikan.
+- PID di `/tmp/moka_<port>.pid`, log di `/tmp/moka_<port>.log`.
+  PID lama `qwenlib_<port>.pid` masih dibaca dan dimatikan oleh `moka --stop`.
+- Histori `Chat` dipangkas otomatis agar muat dalam `MOKA_CTX`.
 
 ## Catatan performa
 
@@ -95,185 +100,98 @@ Benchmark di perangkat ini (2 core besar, sebelum throttling):
 | tanpa pin + 2 thread | ~7.2 t/s |
 | 8 thread | ~0.1 t/s |
 
-Tuning kernel **tidak mungkin** dari proot (governor/sysctl ditolak).
-Jika perangkat panas, frekuensi core turun ke ~1.5 GHz dan throughput bisa
-anjlok ke ~1.5 t/s; tunggu dingin sebelum benchmark ulang.
+Tuning kernel **tidak mungkin** dari proot (governor/sysctl ditolak). Saat
+panas, frekuensi turun ke ~1.5 GHz dan throughput bisa anjlok.
 
 ## Batasan kualitas
 
-0.5B bukan model pengetahuan. Gunakan untuk:
-
-- snippet pendek, regex, rename, commit message
-- ringkas/parafrase teks pendek
-- klasifikasi sederhana
-
-Jangan gunakan untuk fakta, desain sistem, atau debugging multi-file.
+0.5B bukan model pengetahuan. Cocok untuk snippet pendek, regex, rename,
+commit message, ringkas/parafrase, klasifikasi sederhana. Tidak untuk fakta,
+desain sistem, atau debugging multi-file.
 
 ## Integrasi OpenCode
 
-Model lokal bisa dipakai sebagai provider OpenCode (format OpenAI-compatible).
-
-### 1. Jalankan server
-
 ```bash
-qwen --serve all --ctx 8192
+moka --serve all --ctx 8192
 ```
-
-Ini menyalakan dua server:
 
 | Model | Port | Alias |
 |---|---|---|
-| Instruct | 8081 | `qwen-instruct` |
-| Coder | 8082 | `qwen-coder` |
+| Instruct | 8081 | `moka-instruct` |
+| Coder | 8082 | `moka-coder` |
+| Router | 8090 | `moka`, `econome` |
 
-### 2. Konfigurasi provider
+Provider OpenCode:
 
-Tambahkan ke `~/.config/opencode/opencode.json`:
-
-```jsonc
-{
-  "providers": {
-    "qwen-local": {
-      "name": "Qwen Local (Instruct 0.5B)",
-      "package": "@opencode/ai/providers/openai-compatible",
-      "settings": { "baseURL": "http://127.0.0.1:8081/v1" },
-      "models": {
-        "instruct": {
-          "modelID": "qwen-instruct",
-          "limit": { "context": 8192, "output": 512 },
-          "capabilities": { "tools": false }
-        }
-      }
-    },
-    "qwen-coder": {
-      "name": "Qwen Local (Coder 0.5B)",
-      "package": "@opencode/ai/providers/openai-compatible",
-      "settings": { "baseURL": "http://127.0.0.1:8082/v1" },
-      "models": {
-        "coder": {
-          "modelID": "qwen-coder",
-          "limit": { "context": 8192, "output": 512 },
-          "capabilities": { "tools": false }
-        }
-      }
-    }
-  }
-}
-```
-
-### 3. Pilih model
+| Provider | Model | baseURL |
+|---|---|---|
+| `moka-local` | `instruct` | `http://127.0.0.1:8081/v1` |
+| `moka-coder` | `coder` | `http://127.0.0.1:8082/v1` |
+| `moka-auto` | `moka`, `econome` | `http://127.0.0.1:8090/v1` |
 
 ```bash
-opencode models | grep qwen
-opencode run -m qwen-local/instruct "halo"
+opencode run -m moka-auto/moka "halo"
 ```
 
-Atau di TUI: `/models` → `qwen-local/instruct` atau `qwen-coder/coder`.
+Catatan: system prompt OpenCode ~4900 token, jadi context minimal 8192.
+Tool calling dimatikan (`"tools": false`) karena model 0.5B tidak andal.
 
-### Catatan penting
+## Router: satu pintu, lokal + cloud
 
-- System prompt OpenCode memakai ~4900 token. Context **harus** minimal 8192,
-  kalau tidak request ditolak: `request exceeds the available context size`.
-- Prompt evaluation hanya ~13 t/s, jadi satu turn pertama bisa **beberapa menit**.
-  Ini batas perangkat, bukan konfigurasi.
-- Tool calling dimatikan (`"tools": false`) karena model 0.5B tidak andal.
-- Server harus hidup sebelum OpenCode mengirim request; kalau mati, panggil
-  `qwen --serve all` lagi.
-
-## Auto-startup (Termux:Boot)
-
-Skrip boot ada di `~/.termux/boot/start-qwen.sh`. Termux:Boot menjalankannya
-saat perangkat dinyalakan (butuh aplikasi **Termux:Boot** terpasang dan
-dibuka sekali setelah instalasi).
-
-Isinya menyalakan dua server secara langsung dari sisi Termux (tanpa proot):
-
-| Server | Model | Port | Alias |
-|---|---|---|---|
-| instruct | Qwen2.5 0.5B Instruct | 8081 | `qwen-instruct` |
-| coder | Qwen2.5-Coder 0.5B | 8082 | `qwen-coder` |
-
-Detail:
-
-- `taskset -c 6,7` + `-t 1` + `--prio -1` + `-c 8192`, `--host 127.0.0.1`.
-- Base sengaja di-set hemat CPU: 1 thread (≈0.17 s CPU/token, ~5.4 tok/s)
-  dengan prioritas rendah, bukan 2 thread yang ~30% lebih boros.
-- `termux-wake-lock` agar Android tidak membekukan proses.
-- PID ditulis ke `$PREFIX/tmp/qwenlib_<port>.pid`; `qwen --stop` membaca
-  lokasi itu juga, jadi bisa mematikan server yang dinyalakan saat boot.
-- Log di `~/.qwen-server/{instruct,coder}.log` dan `boot.log`.
-- Idempoten: jika PID masih hidup, server tidak dijalankan dua kali.
-
-Uji manual tanpa reboot:
-
-```bash
-bash ~/.termux/boot/start-qwen.sh
-```
-
-## Auto-startup tanpa aplikasi tambahan
-
-Android tidak menjalankan aplikasi apa pun saat boot tanpa *boot receiver*
-(Termux:Boot) atau root. Karena itu ada jalur kedua yang tidak butuh app:
-**server dinyalakan saat Termux dibuka**, dan itu otomatis terjadi sebelum
-OpenCode dipakai.
-
-Hook terpasang di dua shell Termux:
-
-- `~/.bashrc`
-- `~/.config/fish/config.fish` — **sebelum** baris auto-login proot, supaya
-  server dijalankan dari sisi Termux, bukan anak proses proot.
-
-Isinya:
-
-```sh
-"$HOME/.local/bin/qwen" --ensure >/dev/null 2>&1 &
-```
-
-Perintah `qwen --ensure`:
-
-- hanya menyalakan server yang belum hidup, lalu langsung keluar (~2 detik);
-- memakai pidfile + file lock per port, jadi aman walau beberapa shell dibuka
-  bersamaan;
-- server yang masih loading dianggap hidup (tidak men-spawn duplikat);
-- pid/model dicatat di `$TMPDIR/qwenlib_<port>.{pid,model}`.
-
-`qwen --stop` sekarang juga mematikan proses yatim dan menunggu hingga benar-
-benar keluar (SIGTERM lalu SIGKILL bila perlu).
-
-Jika perangkat di-root, alternatif boot sejati adalah skrip di
-`/data/adb/service.d` (Magisk) yang memanggil `~/.termux/boot/start-qwen.sh`.
-
-## Econome: satu nama, lokal + cloud
-
-`qwen --router` menyalakan gateway di **port 8090**. Semua model diakses lewat
-satu endpoint, dan `econome` memilih rute otomatis:
+`moka --router` menyalakan gateway di **port 8090**.
 
 | Permintaan | Rute |
 |---|---|
-| `econome` / `auto`, prompt kecil & sederhana | lokal: instruct (teks) / coder (kode) |
-| `econome`, prompt > `QWEN_ECONOME_LOCAL_TOKENS` (~1800 token) | 9router `eco` |
-| `econome` dengan `tools` di request | 9router `eco` |
-| `qwen-instruct`, `qwen-coder`, `instruct`, `coder` | lokal, paksa |
+| `moka` / `econome` / `auto`, prompt kecil | lokal: instruct (teks) / coder (kode) |
+| `moka`, prompt > `MOKA_ECONOME_LOCAL_TOKENS` | 9router `eco` |
+| `moka` dengan `tools` | 9router `eco` |
+| `moka-instruct` / `moka-coder` / `instruct` / `coder` | lokal, paksa |
+| `qwen-instruct` / `qwen-coder` (lama) | lokal, paksa |
 | `9router/<id>` | 9router, prefiks dibuang |
 | id cloud lain (mis. `gemini/gemini-3.1-flash-lite`) | 9router apa adanya |
-| lokal gagal / mati saat `econome` | cloud `eco`, header `X-Qwen-Fallback: 1` |
+| lokal gagal saat `moka` | cloud `eco`, `X-Moka-Fallback: 1` |
 
-Header respons: `X-Qwen-Route` (`local`/`cloud`) dan `X-Qwen-Model` (model yang
-benar-benar dipakai).
+Header respons: `X-Moka-Route`, `X-Moka-Model` (dan versi `X-Qwen-*` untuk
+kompatibilitas).
 
 ```bash
 curl http://127.0.0.1:8090/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"econome","messages":[{"role":"user","content":"halo"}],"max_tokens":16}'
+  -d '{"model":"moka","messages":[{"role":"user","content":"halo"}],"max_tokens":16}'
 ```
 
-`qwen --ensure` menyalakan ketiganya: instruct, coder, router, plus gateway
-cloud 9router (`--host 127.0.0.1`) bila belum hidup. `qwen --stop` hanya
-mematikan model lokal + router; 9router dibiarkan hidup karena juga dipakai
-provider OpenCode `9router`.
+`moka --ensure` menyalakan instruct, coder, router, dan gateway 9router
+(`--host 127.0.0.1`) bila belum hidup. `moka --stop` mematikan model lokal +
+router; 9router dibiarkan hidup karena dipakai provider OpenCode `9router`.
 
-OpenCode: provider **`qwen-auto/econome`**.
+Routing tetap satu request pada satu waktu (bukan paralel). Prompt panjang
+otomatis pindah ke cloud, jadi kualitas tidak dibatasi 0.5B — tetapi berarti
+keluar dari perangkat.
 
-Catatan: routing tetap satu request pada satu waktu (bukan paralel). Prompt
-panjang otomatis pindah ke cloud, jadi kualitas tidak dibatasi 0.5B —
-tetapi juga berarti keluar dari perangkat.
+## Auto-startup
+
+- **Termux:Boot**: `~/.termux/boot/start-moka.sh` menyalakan dua server
+  langsung dari sisi Termux (`taskset -c 6,7`, `-t 1`, `--prio -1`, ctx 8192)
+  lalu memanggil `moka --ensure` untuk router.
+- **Saat Termux dibuka**: hook `moka --ensure` di `~/.bashrc` dan
+  `~/.config/fish/config.fish` (sebelum auto-login proot).
+- Log boot di `~/.moka-server/`.
+
+Uji manual:
+
+```bash
+bash ~/.termux/boot/start-moka.sh
+moka --status
+```
+
+## Kompatibilitas nama lama
+
+| Lama | Baru |
+|---|---|
+| `qwen` (shell/CLI) | `moka` (shim tetap ada) |
+| `python -m qwenlib` | `python -m moka` (shim tetap ada) |
+| `from qwenlib import ...` | `from moka import ...` (shim tetap ada) |
+| `QwenError` | `MokaError` (alias tetap ada) |
+| `qwen-instruct`, `qwen-coder` | `moka-instruct`, `moka-coder` (diterima router) |
+| `QWEN_*` env | `MOKA_*` (fallback otomatis) |
+| `qwenlib_<port>.pid` | `moka_<port>.pid` (dibaca saat `--stop`) |

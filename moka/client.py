@@ -1,4 +1,7 @@
-"""qwenlib core: start/manage llama-server and send completions."""
+"""moka core: start/manage llama-server and send completions.
+
+``moka`` is this project's name; the model served is Qwen 2.5 0.5B.
+"""
 
 from __future__ import annotations
 
@@ -17,11 +20,26 @@ import urllib.request
 from pathlib import Path
 from typing import Iterator
 
+
+def _env(suffix: str, default=None):
+    """Read ``MOKA_<suffix>``, falling back to legacy ``QWEN_<suffix>``."""
+    for prefix in ("MOKA", "QWEN"):
+        value = os.environ.get(f"{prefix}_{suffix}")
+        if value is not None:
+            return value
+    return default
+
+
 MODELS = {
     "instruct": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
     "coder": "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
 }
-ALIASES = {"instruct": "qwen-instruct", "coder": "qwen-coder"}
+ALIASES = {"instruct": "moka-instruct", "coder": "moka-coder"}
+LEGACY_ALIASES = {
+    "qwen-instruct": "instruct", "qwen-coder": "coder",
+    "moka-instruct": "instruct", "moka-coder": "coder",
+    "instruct": "instruct", "coder": "coder",
+}
 PORTS = {"instruct": 8081, "coder": 8082}
 
 HOME = Path(os.environ.get("HOME", "~")).expanduser()
@@ -42,28 +60,28 @@ def _default_model_dir() -> Path:
     return candidates[0]
 
 
-MODEL_DIR = Path(os.environ.get("QWEN_MODEL_DIR") or _default_model_dir())
-DEFAULT_PORT = int(os.environ.get("QWEN_PORT", "8081"))
-DEFAULT_CTX = int(os.environ.get("QWEN_CTX", "1024"))
-REPEAT_PENALTY = float(os.environ.get("QWEN_REPEAT_PENALTY", "1.15"))
-TOP_P = float(os.environ.get("QWEN_TOP_P", "0.9"))
-THREADS = os.environ.get("QWEN_THREADS", "1")
-ROUTER_PORT = int(os.environ.get("QWEN_ROUTER_PORT", "8090"))
-CLOUD_PORT = int(os.environ.get("QWEN_CLOUD_PORT", "20128"))
-PRIO = os.environ.get("QWEN_PRIO", "-1")
-CPUS = os.environ.get("QWEN_CPUS", "6,7")
+MODEL_DIR = Path(_env("MODEL_DIR") or _default_model_dir())
+DEFAULT_PORT = int(_env("PORT", "8081"))
+DEFAULT_CTX = int(_env("CTX", "1024"))
+REPEAT_PENALTY = float(_env("REPEAT_PENALTY", "1.15"))
+TOP_P = float(_env("TOP_P", "0.9"))
+THREADS = _env("THREADS", "1")
+ROUTER_PORT = int(_env("ROUTER_PORT", "8090"))
+CLOUD_PORT = int(_env("CLOUD_PORT", "20128"))
+PRIO = _env("PRIO", "-1")
+CPUS = _env("CPUS", "6,7")
 
-_START_TIMEOUT = float(os.environ.get("QWEN_START_TIMEOUT", "120"))
+_START_TIMEOUT = float(_env("START_TIMEOUT", "120"))
 
 
-class QwenError(RuntimeError):
+class MokaError(RuntimeError):
     """Server or request failure."""
 
 
 @contextlib.contextmanager
 def _port_lock(port: int):
     """Cross-process lock so two ensures cannot start duplicate servers."""
-    path = TMPDIR / f"qwenlib_{port}.lock"
+    path = TMPDIR / f"moka_{port}.lock"
     handle = open(path, "a+")
     try:
         fcntl.flock(handle, fcntl.LOCK_EX)
@@ -86,7 +104,7 @@ def _model_path(model: str) -> Path:
         return MODEL_DIR / MODELS[model]
     path = Path(model).expanduser()
     if not path.is_file():
-        raise QwenError(f"model not found: {path}")
+        raise MokaError(f"model not found: {path}")
     return path
 
 
@@ -99,7 +117,7 @@ def _post(url: str, payload: dict, timeout: float) -> dict:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read())
     except urllib.error.URLError as exc:
-        raise QwenError(f"request failed: {exc}") from exc
+        raise MokaError(f"request failed: {exc}") from exc
 
 
 class Server:
@@ -119,9 +137,9 @@ class Server:
         self.threads = threads
         self.cpus = cpus
         self.proc: subprocess.Popen | None = None
-        self.log_path = TMPDIR / f"qwenlib_{port}.log"
-        self.pid_path = TMPDIR / f"qwenlib_{port}.pid"
-        self.model_path = TMPDIR / f"qwenlib_{port}.model"
+        self.log_path = TMPDIR / f"moka_{port}.log"
+        self.pid_path = TMPDIR / f"moka_{port}.pid"
+        self.model_path = TMPDIR / f"moka_{port}.model"
 
     # -- lifecycle -------------------------------------------------
     def _healthy(self) -> bool:
@@ -191,12 +209,12 @@ class Server:
                 self._kill_recorded()
                 time.sleep(0.5)
             else:
-                raise QwenError(
+                raise MokaError(
                     f"port {self.port} is already used by another server "
-                    f"(different model); set QWEN_PORT to another port"
+                    f"(different model); set MOKA_PORT to another port"
                 )
         if not self.path.is_file():
-            raise QwenError(f"model not found: {self.path}")
+            raise MokaError(f"model not found: {self.path}")
         cmd = [
             "llama-server", "-m", str(self.path),
             "-a", self.alias,
@@ -227,7 +245,7 @@ class Server:
             time.sleep(0.5)
         tail = self._log_tail()
         self.stop()
-        raise QwenError(
+        raise MokaError(
             f"server failed to become ready (log: {self.log_path})\n{tail}"
         )
 
@@ -278,7 +296,7 @@ class Server:
         data = _post(
             f"http://127.0.0.1:{self.port}/completion",
             payload,
-            timeout=float(os.environ.get("QWEN_TIMEOUT", "180")),
+            timeout=float(_env("TIMEOUT", "180")),
         )
         return (data.get("content") or "").strip()
 
@@ -395,7 +413,7 @@ def _router_healthy() -> bool:
 def _spawn_router() -> bool:
     """Start the router if it is not alive. True if just started."""
     with _port_lock(ROUTER_PORT):
-        pid_file = TMPDIR / f"qwenlib_{ROUTER_PORT}.pid"
+        pid_file = TMPDIR / f"moka_{ROUTER_PORT}.pid"
         if pid_file.is_file():
             try:
                 if _alive(int(pid_file.read_text().strip())):
@@ -407,13 +425,13 @@ def _spawn_router() -> bool:
         env = os.environ.copy()
         root = str(Path(__file__).resolve().parent.parent)
         env["PYTHONPATH"] = root + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-        log = open(TMPDIR / f"qwenlib_{ROUTER_PORT}.log", "wb")
+        log = open(TMPDIR / f"moka_{ROUTER_PORT}.log", "wb")
         proc = subprocess.Popen(
-            [sys.executable, "-m", "qwenlib", "--router", "--router-port", str(ROUTER_PORT)],
+            [sys.executable, "-m", "moka", "--router", "--router-port", str(ROUTER_PORT)],
             stdout=log, stderr=log, start_new_session=True, env=env,
         )
         pid_file.write_text(str(proc.pid))
-        (TMPDIR / f"qwenlib_{ROUTER_PORT}.model").write_text("router")
+        (TMPDIR / f"moka_{ROUTER_PORT}.model").write_text("router")
         return True
 
 
@@ -427,7 +445,7 @@ def _port_open(port: int) -> bool:
 def _spawn_cloud() -> bool:
     """Start the 9router cloud gateway if down (detached)."""
     with _port_lock(CLOUD_PORT):
-        pid_file = TMPDIR / f"qwenlib_{CLOUD_PORT}.pid"
+        pid_file = TMPDIR / f"moka_{CLOUD_PORT}.pid"
         if _port_open(CLOUD_PORT):
             return False
         if pid_file.is_file():
@@ -440,7 +458,7 @@ def _spawn_cloud() -> bool:
         if not exe:
             return False
         env = os.environ.copy()
-        log = open(TMPDIR / f"qwenlib_{CLOUD_PORT}.log", "wb")
+        log = open(TMPDIR / f"moka_{CLOUD_PORT}.log", "wb")
         proc = subprocess.Popen(
             [exe, "--skip-update", "--no-browser", "--host", "127.0.0.1",
              "-p", str(CLOUD_PORT)],
@@ -448,7 +466,7 @@ def _spawn_cloud() -> bool:
             start_new_session=True, env=env,
         )
         pid_file.write_text(str(proc.pid))
-        (TMPDIR / f"qwenlib_{CLOUD_PORT}.model").write_text("9router")
+        (TMPDIR / f"moka_{CLOUD_PORT}.model").write_text("9router")
         return True
 
 
@@ -489,8 +507,9 @@ def stop() -> bool:
     ]
     for port in {DEFAULT_PORT, *PORTS.values(), ROUTER_PORT}:
         pid_path = next(
-            (d / f"qwenlib_{port}.pid" for d in pid_dirs
-             if (d / f"qwenlib_{port}.pid").is_file()),
+            (d / f"{prefix}_{port}.pid" for prefix in ("moka", "qwenlib")
+             for d in pid_dirs
+             if (d / f"{prefix}_{port}.pid").is_file()),
             None,
         )
         if pid_path is None:
@@ -523,7 +542,7 @@ def stop() -> bool:
 
 
 def _router_pids() -> list[int]:
-    """PIDs of ``python -m qwenlib --router`` (checks argv, not shell names)."""
+    """PIDs of ``python -m moka --router`` (checks argv, not shell names)."""
     found: list[int] = []
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
@@ -536,7 +555,7 @@ def _router_pids() -> list[int]:
         except OSError:
             continue
         args = [a.decode(errors="replace") for a in argv if a]
-        if "qwenlib" in args and "--router" in args:
+        if ("moka" in args or "qwenlib" in args) and "--router" in args:
             found.append(int(entry.name))
     return found
 

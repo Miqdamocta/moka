@@ -24,17 +24,17 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .client import ALIASES, PORTS
+from .client import ALIASES, LEGACY_ALIASES, PORTS, _env
 
-ROUTER_PORT = int(os.environ.get("QWEN_ROUTER_PORT", "8090"))
+ROUTER_PORT = int(_env("ROUTER_PORT", "8090"))
 
-CLOUD_URL = os.environ.get("QWEN_CLOUD_URL", "http://127.0.0.1:20128/v1").rstrip("/")
-CLOUD_ECO = os.environ.get("QWEN_CLOUD_ECO", "eco")
+CLOUD_URL = _env("CLOUD_URL", "http://127.0.0.1:20128/v1").rstrip("/")
+CLOUD_ECO = _env("CLOUD_ECO", "eco")
 # Token estimate: prompts above this go straight to the cloud.
-LOCAL_TOKEN_LIMIT = int(os.environ.get("QWEN_ECONOME_LOCAL_TOKENS", "1800"))
+LOCAL_TOKEN_LIMIT = int(_env("ECONOME_LOCAL_TOKENS", "1800"))
 
 _KEY_CANDIDATES = [
-    Path(os.environ.get("QWEN_CLOUD_KEY_FILE", "")),
+    Path(_env("CLOUD_KEY_FILE", "")),
     Path("/root/.config/opencode/9router.key"),
     Path(os.environ.get("HOME", "~")).expanduser() / ".config/opencode/9router.key",
 ]
@@ -64,7 +64,8 @@ _CODE_HINTS = (
     "html", "css", "json", "yaml", "git ", "npm ", "pip ",
 )
 
-_LOCAL_ONLY = {"instruct", "coder", *ALIASES.values(), *ALIASES.keys()}
+_LOCAL_ONLY = {"instruct", "coder", *ALIASES.values(), *ALIASES.keys(),
+              *LEGACY_ALIASES.keys()}
 
 _rr_lock = threading.Lock()
 _rr_state = {"next": "instruct"}
@@ -104,10 +105,10 @@ def _local_model(prompt: str) -> str:
 
 def plan(payload: dict) -> tuple[str, str]:
     """Decide the route: (kind, model). kind = local | cloud."""
-    requested = str(payload.get("model") or "econome").strip()
+    requested = str(payload.get("model") or "moka").strip()
     low = requested.lower()
 
-    if low in ("", "auto", "econome", "qwen"):
+    if low in ("", "auto", "moka", "econome", "qwen"):
         if payload.get("tools"):
             return "cloud", CLOUD_ECO
         if _estimate_tokens(payload) > LOCAL_TOKEN_LIMIT:
@@ -115,7 +116,7 @@ def plan(payload: dict) -> tuple[str, str]:
         return "local", _local_model(_prompt_text(payload))
 
     if low in _LOCAL_ONLY:
-        name = ALIASES.get(low, low)
+        name = LEGACY_ALIASES.get(low) or ALIASES.get(low, low)
         return "local", name if name in PORTS else low
 
     if low.startswith("9router/"):
@@ -126,7 +127,7 @@ def plan(payload: dict) -> tuple[str, str]:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "qwen-router/0.2"
+    server_version = "moka-router/0.3"
 
     def log_message(self, fmt: str, *args) -> None:
         pass
@@ -146,13 +147,16 @@ class Handler(BaseHTTPRequestHandler):
         route = self.path.rstrip("/")
         if route in ("/v1/models", "/models"):
             data = [{
-                "id": "econome", "object": "model", "owned_by": "qwen-router",
+                "id": "moka", "object": "model", "owned_by": "moka-router",
                 "meta": {"desc": "automatic: local first, cloud when needed"},
+            }, {
+                "id": "econome", "object": "model", "owned_by": "moka-router",
+                "meta": {"desc": "legacy alias of moka"},
             }]
             for name, port in PORTS.items():
                 data.append({
                     "id": ALIASES.get(name, name), "object": "model",
-                    "owned_by": "qwen-local", "meta": {"port": port},
+                    "owned_by": "moka-local", "meta": {"port": port},
                 })
             for model in self._cloud_models():
                 data.append(model)
@@ -204,9 +208,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(resp.status)
         self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
         self.send_header("Connection", "close")
+        self.send_header("X-Moka-Model", model_label)
+        self.send_header("X-Moka-Route", route)
+        # legacy headers so old clients keep working
         self.send_header("X-Qwen-Model", model_label)
         self.send_header("X-Qwen-Route", route)
         if fallback:
+            self.send_header("X-Moka-Fallback", "1")
             self.send_header("X-Qwen-Fallback", "1")
         self.end_headers()
         try:
@@ -276,8 +284,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def run(port: int = ROUTER_PORT) -> None:
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"qwen-router on http://127.0.0.1:{port}/v1  "
-          f"(econome = local + cloud {CLOUD_URL})", flush=True)
+    print(f"moka-router on http://127.0.0.1:{port}/v1  "
+          f"(moka = local + cloud {CLOUD_URL})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
