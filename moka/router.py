@@ -26,6 +26,7 @@ from pathlib import Path
 from .client import ALIASES, LEGACY_ALIASES, PORTS, _env, _port_open, ensure_model
 
 ROUTER_PORT = int(_env("ROUTER_PORT", "8090"))
+ROUTER_LOG = Path(_env("ROUTER_LOG", str(Path.home() / ".moka-server" / "router.log")))
 
 CLOUD_URL = _env("CLOUD_URL", "http://127.0.0.1:20128/v1").rstrip("/")
 CLOUD_ECO = _env("CLOUD_ECO", "eco")
@@ -91,6 +92,27 @@ def _estimate_tokens(payload: dict) -> int:
 def _local_model(prompt: str) -> str:
     """Deterministic: code goes to coder, everything else to instruct."""
     return "coder" if _looks_like_code(prompt) else "instruct"
+
+
+def _write_route_log(payload: dict, kind: str, model: str, path: str) -> None:
+    """Record routing metadata without storing prompt or message content."""
+    try:
+        ROUTER_LOG.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "route": kind,
+            "model": model,
+            "requested_model": str(payload.get("model") or "moka"),
+            "path": path,
+            "messages": len(payload.get("messages") or []),
+            "prompt_chars": len(_prompt_text(payload)),
+            "estimated_tokens": _estimate_tokens(payload),
+            "tools": bool(payload.get("tools")),
+        }
+        with ROUTER_LOG.open("a", encoding="utf-8") as log:
+            log.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def plan(payload: dict) -> tuple[str, str]:
@@ -235,6 +257,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         kind, model = plan(payload)
+        _write_route_log(payload, kind, model, self.path)
         path = self.path
         if kind == "local":
             if model not in PORTS:

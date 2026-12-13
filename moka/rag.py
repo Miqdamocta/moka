@@ -1,0 +1,313 @@
+"""Small local RAG store backed by SQLite and a llama.cpp embedding endpoint."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import socket
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from .client import MokaError, _env
+
+HOME = Path.home()
+DB_PATH = Path(_env("RAG_DB") or HOME / ".local/share/moka/knowledge.sqlite3").expanduser()
+
+
+def _default_embed_model() -> Path:
+    candidates = [
+        HOME / "models/multilingual-e5-small-q8_0.gguf",
+        Path("/data/data/com.termux/files/home/models/multilingual-e5-small-q8_0.gguf"),
+    ]
+    return next((path for path in candidates if path.is_file()), candidates[0])
+
+
+EMBED_MODEL = Path(_env("EMBED_MODEL") or _default_embed_model()).expanduser()
+EMBED_PORT = int(_env("EMBED_PORT", "8083"))
+CHUNK_CHARS = int(_env("RAG_CHUNK_CHARS", "900"))
+CHUNK_OVERLAP = int(_env("RAG_CHUNK_OVERLAP", "120"))
+MAX_FILE_BYTES = int(_env("RAG_MAX_FILE_BYTES", str(2 * 1024 * 1024)))
+MAX_INDEX_FILES = int(_env("RAG_MAX_INDEX_FILES", "300"))
+_TEXT_SUFFIXES = {
+    ".txt", ".md", ".rst", ".py", ".js", ".ts", ".tsx", ".jsx", ".json",
+    ".toml", ".yaml", ".yml", ".sh", ".html", ".css", ".sql", ".xml", ".csv",
+}
+
+
+def _connect():
+    import sqlite3
+
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(DB_PATH, timeout=20)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS chunks (
+            id INTEGER PRIMARY KEY,
+            source TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            part INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            vector BLOB NOT NULL,
+            UNIQUE(source, digest, part)
+        )"""
+    )
+    db.execute("CREATE INDEX IF NOT EXISTS chunks_source ON chunks(source)")
+    db.commit()
+    return db
+
+
+def _port_open(port: int) -> bool:
+    with socket.socket() as sock:
+        sock.settimeout(0.2)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _start_embedder() -> None:
+    if _port_open(EMBED_PORT):
+        return
+    if not EMBED_MODEL.is_file():
+        raise MokaError(
+            f"embedding model missing: {EMBED_MODEL}; set MOKA_EMBED_MODEL"
+        )
+    import shutil
+    import subprocess
+    import tempfile
+    import time
+
+    exe = shutil.which("llama-server")
+    if not exe:
+        raise MokaError("llama-server not found")
+    log_path = Path(tempfile.gettempdir()) / f"moka_embed_{EMBED_PORT}.log"
+    pid_path = Path(tempfile.gettempdir()) / f"moka_embed_{EMBED_PORT}.pid"
+    cmd = [
+        exe, "-m", str(EMBED_MODEL), "--embeddings", "-c", "512",
+        "-t", "1", "--prio", "-1", "--port", str(EMBED_PORT),
+        "--host", "127.0.0.1",
+    ]
+    cpus = _env("CPUS", "6,7")
+    taskset = shutil.which("taskset")
+    if taskset and cpus:
+        cmd = [taskset, "-c", cpus, *cmd]
+    log = open(log_path, "ab")
+    proc = subprocess.Popen(cmd, stdout=log, stderr=log, start_new_session=True)
+    pid_path.write_text(str(proc.pid))
+    deadline = time.monotonic() + float(_env("EMBED_START_TIMEOUT", "90"))
+    while time.monotonic() < deadline:
+        if _port_open(EMBED_PORT):
+            return
+        if proc.poll() is not None:
+            break
+        time.sleep(0.5)
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        tail = log_path.read_text(errors="replace").splitlines()[-10:]
+    except OSError:
+        tail = []
+    raise MokaError("embedding server failed to start:\n" + "\n".join(tail))
+
+
+def embed(text: str, *, query: bool = False) -> list[float]:
+    _start_embedder()
+    # E5 models expect these prefixes for retrieval.
+    value = ("query: " if query else "passage: ") + text
+    payload = json.dumps({"input": value, "model": "multilingual-e5-small"}).encode()
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{EMBED_PORT}/v1/embeddings",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    last_error = None
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as response:
+                data = json.loads(response.read())
+            return data["data"][0]["embedding"]
+        except (urllib.error.URLError, KeyError, IndexError, ValueError) as exc:
+            last_error = exc
+            if isinstance(exc, urllib.error.HTTPError) and exc.code not in (429, 502, 503, 504):
+                break
+            time.sleep(0.4 * (attempt + 1))
+    raise MokaError(f"embedding request failed: {last_error}") from last_error
+
+
+def _chunks(text: str):
+    text = text.replace("\r\n", "\n").replace("\x00", "").strip()
+    if not text:
+        return
+    start = 0
+    while start < len(text):
+        end = min(start + CHUNK_CHARS, len(text))
+        if end < len(text):
+            boundary = max(text.rfind("\n\n", start, end), text.rfind("\n", start, end))
+            if boundary > start + CHUNK_CHARS // 2:
+                end = boundary
+        part = text[start:end].strip()
+        if part:
+            yield part
+        if end >= len(text):
+            break
+        start = max(start + 1, end - CHUNK_OVERLAP)
+
+
+def _source_name(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return str(path.resolve())
+
+
+def _store_chunks(db, source: str, text: str) -> int:
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    exists = db.execute(
+        "SELECT 1 FROM chunks WHERE source=? AND digest=? LIMIT 1",
+        (source, digest),
+    ).fetchone()
+    if exists:
+        return 0
+    pieces = list(_chunks(text))
+    vectors = [embed(piece) for piece in pieces]
+    db.execute("DELETE FROM chunks WHERE source=?", (source,))
+    db.executemany(
+        "INSERT INTO chunks(source,digest,part,text,vector) VALUES(?,?,?,?,?)",
+        [
+            (source, digest, i, piece,
+             json.dumps(vector, separators=(",", ":")).encode())
+            for i, (piece, vector) in enumerate(zip(pieces, vectors))
+        ],
+    )
+    return len(pieces)
+
+
+def index_path(path: str, *, replace: bool = True) -> tuple[int, str]:
+    target = Path(path).expanduser().resolve()
+    if not target.exists():
+        raise MokaError(f"path not found: {target}")
+    if target.is_dir() and any(
+        part in {".ssh", ".gnupg", ".config", ".termux"} for part in target.parts
+    ):
+        raise MokaError("refusing to index sensitive configuration directories")
+    if target.is_file():
+        files = [target]
+        root = target.parent
+    else:
+        root = target
+        files = []
+        for p in target.rglob("*"):
+            if p.is_dir() and p.name in {
+                ".ssh", ".gnupg", ".config", ".termux", ".git", "__pycache__"
+            }:
+                continue
+            if any(
+                part in {".ssh", ".gnupg", ".config", ".termux", ".git", "__pycache__"}
+                for part in p.relative_to(root).parts[:-1]
+            ):
+                continue
+            if p.is_file() and p.suffix.lower() in _TEXT_SUFFIXES:
+                files.append(p)
+                if len(files) >= MAX_INDEX_FILES:
+                    break
+        files.sort()
+    db = _connect()
+    indexed = 0
+    try:
+        for file in files:
+            try:
+                if file.stat().st_size > MAX_FILE_BYTES:
+                    continue
+                text = file.read_text(encoding="utf-8", errors="replace")
+                if not text.strip():
+                    continue
+                source = _source_name(file, root)
+                if not replace and db.execute(
+                    "SELECT 1 FROM chunks WHERE source=? LIMIT 1", (source,)
+                ).fetchone():
+                    continue
+                indexed += _store_chunks(db, source, text)
+            except (OSError, UnicodeError):
+                continue
+        if target.is_dir() and replace:
+            existing = {
+                row[0] for row in db.execute("SELECT DISTINCT source FROM chunks")
+            }
+            current = {_source_name(file, root) for file in files}
+            removed = existing - current
+            if removed:
+                db.executemany(
+                    "DELETE FROM chunks WHERE source=?",
+                    [(source,) for source in removed],
+                )
+        db.commit()
+    finally:
+        db.close()
+    return indexed, str(DB_PATH)
+
+
+def search(query: str, limit: int = 5) -> list[dict]:
+    query = query.strip()
+    if not query:
+        raise MokaError("query is required")
+    limit = max(1, min(int(limit), 10))
+    qvec = embed(query, query=True)
+    qnorm = math.sqrt(sum(v * v for v in qvec)) or 1.0
+    db = _connect()
+    try:
+        rows = db.execute("SELECT source,part,text,vector FROM chunks").fetchall()
+    finally:
+        db.close()
+    results = []
+    for source, part, text, raw in rows:
+        vec = json.loads(raw)
+        dot = sum(a * b for a, b in zip(qvec, vec))
+        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+        results.append({
+            "source": source,
+            "part": part,
+            "score": dot / (qnorm * norm),
+            "text": text,
+        })
+    results.sort(key=lambda row: row["score"], reverse=True)
+    return results[:limit]
+
+
+def stats() -> dict:
+    db = _connect()
+    try:
+        chunks, sources = db.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT source) FROM chunks"
+        ).fetchone()
+    finally:
+        db.close()
+    return {"chunks": chunks, "sources": sources, "database": str(DB_PATH)}
+
+
+def forget(source: str) -> int:
+    db = _connect()
+    try:
+        cur = db.execute("DELETE FROM chunks WHERE source=?", (source,))
+        db.commit()
+        return cur.rowcount
+    finally:
+        db.close()
+
+
+def index_text(text: str, source: str) -> tuple[int, str]:
+    """Index explicitly supplied text (for approved browser/cloud sources)."""
+    text = text.strip()
+    source = source.strip()
+    if not text or not source:
+        raise MokaError("text and source are required")
+    db = _connect()
+    try:
+        count = _store_chunks(db, source, text)
+        db.commit()
+    finally:
+        db.close()
+    return count, str(DB_PATH)
