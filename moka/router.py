@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import os
 import socket
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -67,10 +66,6 @@ _CODE_HINTS = (
 _LOCAL_ONLY = {"instruct", "coder", *ALIASES.values(), *ALIASES.keys(),
               *LEGACY_ALIASES.keys()}
 
-_rr_lock = threading.Lock()
-_rr_state = {"next": "instruct"}
-
-
 def _looks_like_code(prompt: str) -> bool:
     low = prompt.lower()
     return any(hint in low for hint in _CODE_HINTS)
@@ -94,13 +89,8 @@ def _estimate_tokens(payload: dict) -> int:
 
 
 def _local_model(prompt: str) -> str:
-    """instruct or coder; ambiguous prompts alternate."""
-    if _looks_like_code(prompt):
-        return "coder"
-    with _rr_lock:
-        choice = _rr_state["next"]
-        _rr_state["next"] = "coder" if choice == "instruct" else "instruct"
-    return choice
+    """Deterministic: code goes to coder, everything else to instruct."""
+    return "coder" if _looks_like_code(prompt) else "instruct"
 
 
 def plan(payload: dict) -> tuple[str, str]:

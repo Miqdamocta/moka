@@ -145,7 +145,7 @@ Tool calling dimatikan (`"tools": false`) karena model 0.5B tidak andal.
 
 | Permintaan | Rute |
 |---|---|
-| `moka` / `econome` / `auto`, prompt kecil | lokal: instruct (teks) / coder (kode) |
+| `moka` / `econome` / `auto`, prompt kecil | lokal: instruct (teks) / coder (kode) — deterministik, tanpa round-robin |
 | `moka`, prompt > `MOKA_ECONOME_LOCAL_TOKENS` | 9router `eco` |
 | `moka` dengan `tools` | 9router `eco` |
 | `moka-instruct` / `moka-coder` / `instruct` / `coder` | lokal, paksa |
@@ -166,6 +166,9 @@ curl http://127.0.0.1:8090/v1/chat/completions \
 `moka --ensure` menyalakan instruct, coder, router, dan gateway 9router
 (`--host 127.0.0.1`) bila belum hidup. `moka --stop` mematikan model lokal +
 router; 9router dibiarkan hidup karena dipakai provider OpenCode `9router`.
+
+Aturan lokal sengaja deterministik: teks selalu ke instruct, kode selalu ke
+coder, jadi coder baru menyala saat benar-benar ada kode.
 
 Routing tetap satu request pada satu waktu (bukan paralel). Prompt panjang
 otomatis pindah ke cloud, jadi kualitas tidak dibatasi 0.5B — tetapi berarti
