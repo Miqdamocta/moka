@@ -1,0 +1,632 @@
+"""qwenlib core: start/manage llama-server and send completions."""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Iterator
+
+MODELS = {
+    "instruct": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+    "coder": "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
+}
+ALIASES = {"instruct": "qwen-instruct", "coder": "qwen-coder"}
+PORTS = {"instruct": 8081, "coder": 8082}
+
+HOME = Path(os.environ.get("HOME", "~")).expanduser()
+TMPDIR = Path(tempfile.gettempdir())
+
+
+def _default_model_dir() -> Path:
+    """Find the right model directory (HOME differs inside proot)."""
+    candidates = [
+        HOME / "models",
+        Path("/data/data/com.termux/files/home/models"),
+        Path(__file__).resolve().parent.parent / "models",
+        Path(__file__).resolve().parent.parent.parent / "models",
+    ]
+    for cand in candidates:
+        if cand.is_dir() and any(cand.glob("*.gguf")):
+            return cand
+    return candidates[0]
+
+
+MODEL_DIR = Path(os.environ.get("QWEN_MODEL_DIR") or _default_model_dir())
+DEFAULT_PORT = int(os.environ.get("QWEN_PORT", "8081"))
+DEFAULT_CTX = int(os.environ.get("QWEN_CTX", "1024"))
+REPEAT_PENALTY = float(os.environ.get("QWEN_REPEAT_PENALTY", "1.15"))
+TOP_P = float(os.environ.get("QWEN_TOP_P", "0.9"))
+THREADS = os.environ.get("QWEN_THREADS", "1")
+ROUTER_PORT = int(os.environ.get("QWEN_ROUTER_PORT", "8090"))
+CLOUD_PORT = int(os.environ.get("QWEN_CLOUD_PORT", "20128"))
+PRIO = os.environ.get("QWEN_PRIO", "-1")
+CPUS = os.environ.get("QWEN_CPUS", "6,7")
+
+_START_TIMEOUT = float(os.environ.get("QWEN_START_TIMEOUT", "120"))
+
+
+class QwenError(RuntimeError):
+    """Server or request failure."""
+
+
+@contextlib.contextmanager
+def _port_lock(port: int):
+    """Cross-process lock so two ensures cannot start duplicate servers."""
+    path = TMPDIR / f"qwenlib_{port}.lock"
+    handle = open(path, "a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        handle.close()
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def _model_path(model: str) -> Path:
+    if model in MODELS:
+        return MODEL_DIR / MODELS[model]
+    path = Path(model).expanduser()
+    if not path.is_file():
+        raise QwenError(f"model not found: {path}")
+    return path
+
+
+def _post(url: str, payload: dict, timeout: float) -> dict:
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url, data=data, headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read())
+    except urllib.error.URLError as exc:
+        raise QwenError(f"request failed: {exc}") from exc
+
+
+class Server:
+    """A shared llama-server process."""
+
+    _instance: "Server | None" = None
+    _instance_model: str | None = None
+
+    def __init__(self, model: str = "instruct", ctx: int = DEFAULT_CTX,
+                 port: int = DEFAULT_PORT, threads: str = THREADS,
+                 cpus: str = CPUS, alias: str | None = None) -> None:
+        self.model = model
+        self.alias = alias or ALIASES.get(model, model)
+        self.path = _model_path(model)
+        self.ctx = ctx
+        self.port = port
+        self.threads = threads
+        self.cpus = cpus
+        self.proc: subprocess.Popen | None = None
+        self.log_path = TMPDIR / f"qwenlib_{port}.log"
+        self.pid_path = TMPDIR / f"qwenlib_{port}.pid"
+        self.model_path = TMPDIR / f"qwenlib_{port}.model"
+
+    # -- lifecycle -------------------------------------------------
+    def _healthy(self) -> bool:
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{self.port}/health", timeout=2
+            ) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def _serving_our_model(self) -> bool:
+        """Check the server on this port serves the requested model."""
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{self.port}/props", timeout=3
+            ) as resp:
+                props = json.loads(resp.read())
+        except Exception:
+            return False
+        served = props.get("model_path") or props.get("model") or ""
+        return Path(str(served)).name == self.path.name
+
+    def _recorded_pid(self) -> int | None:
+        try:
+            return int(self.pid_path.read_text().strip())
+        except (OSError, ValueError):
+            return None
+
+    def _kill_recorded(self) -> None:
+        pid = self._recorded_pid()
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                for _ in range(20):
+                    time.sleep(0.25)
+                    os.kill(pid, 0)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                pass
+        self.pid_path.unlink(missing_ok=True)
+
+    def spawn(self) -> bool:
+        """Start the server without waiting. True if it was just spawned."""
+        with _port_lock(self.port):
+            return self._spawn_unlocked()
+
+    def _spawn_unlocked(self) -> bool:
+        pid = self._recorded_pid()
+        if pid and _alive(pid):
+            try:
+                recorded = self.model_path.read_text().strip()
+            except OSError:
+                recorded = ""
+            if recorded in {"", self.model}:
+                return False
+            # pidfile belongs to another model: stop it and restart
+            self._kill_recorded()
+            time.sleep(0.5)
+        if self._healthy():
+            if self.proc is not None:
+                return False  # server kita sendiri
+            if self._serving_our_model():
+                return False
+            if self._recorded_pid():
+                self._kill_recorded()
+                time.sleep(0.5)
+            else:
+                raise QwenError(
+                    f"port {self.port} is already used by another server "
+                    f"(different model); set QWEN_PORT to another port"
+                )
+        if not self.path.is_file():
+            raise QwenError(f"model not found: {self.path}")
+        cmd = [
+            "llama-server", "-m", str(self.path),
+            "-a", self.alias,
+            "-c", str(self.ctx), "-t", str(self.threads),
+            "--port", str(self.port), "--host", "127.0.0.1",
+        ]
+        if PRIO:
+            cmd += ["--prio", PRIO]
+        if shutil.which("taskset") and self.cpus:
+            cmd = ["taskset", "-c", self.cpus] + cmd
+        log = open(self.log_path, "wb")
+        self.proc = subprocess.Popen(
+            cmd, stdout=log, stderr=log, start_new_session=True
+        )
+        self.pid_path.write_text(str(self.proc.pid))
+        self.model_path.write_text(self.model)
+        return True
+
+    def start(self) -> None:
+        if not self.spawn():
+            return
+        deadline = time.time() + _START_TIMEOUT
+        while time.time() < deadline:
+            if self._healthy():
+                return
+            if self.proc.poll() is not None:
+                break
+            time.sleep(0.5)
+        tail = self._log_tail()
+        self.stop()
+        raise QwenError(
+            f"server failed to become ready (log: {self.log_path})\n{tail}"
+        )
+
+    def _log_tail(self, lines: int = 8) -> str:
+        try:
+            text = self.log_path.read_text(errors="replace").splitlines()
+            return "\n".join(text[-lines:])
+        except OSError:
+            return ""
+
+    def stop(self) -> None:
+        proc = self.proc
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        self.proc = None
+        self.pid_path.unlink(missing_ok=True)
+        self.model_path.unlink(missing_ok=True)
+
+    # -- shared instance -------------------------------------------
+    @classmethod
+    def shared(cls, model: str) -> "Server":
+        """Reuse the same server; restart when the model differs."""
+        if cls._instance and cls._instance_model != model:
+            cls._instance.stop()
+            cls._instance = None
+        if cls._instance is None:
+            cls._instance = cls(model=model)
+            cls._instance_model = model
+        return cls._instance
+
+    # -- inference --------------------------------------------------
+    def complete(self, prompt: str, max_tokens: int = 160,
+                 temperature: float = 0.2,
+                 stop: list[str] | None = None) -> str:
+        payload = {
+            "prompt": prompt,
+            "n_predict": max_tokens,
+            "temperature": temperature,
+            "top_p": TOP_P,
+            "repeat_penalty": REPEAT_PENALTY,
+            "stop": stop or ["<|im_end|>"],
+        }
+        data = _post(
+            f"http://127.0.0.1:{self.port}/completion",
+            payload,
+            timeout=float(os.environ.get("QWEN_TIMEOUT", "180")),
+        )
+        return (data.get("content") or "").strip()
+
+    def stream(self, prompt: str, max_tokens: int = 160,
+               temperature: float = 0.2,
+               stop: list[str] | None = None) -> Iterator[str]:
+        payload = {
+            "prompt": prompt,
+            "n_predict": max_tokens,
+            "temperature": temperature,
+            "top_p": TOP_P,
+            "repeat_penalty": REPEAT_PENALTY,
+            "stop": stop or ["<|im_end|>"],
+            "stream": True,
+        }
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/completion",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            for raw in resp:
+                line = raw.decode(errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                body = line[5:].strip()
+                if body == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(body)
+                except json.JSONDecodeError:
+                    continue
+                piece = chunk.get("content")
+                if piece:
+                    yield piece
+
+
+# -- Qwen chat formatting -------------------------------------------
+def _format(messages: list[dict]) -> str:
+    out = []
+    for m in messages:
+        out.append(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>")
+    out.append("<|im_start|>assistant\n")
+    return "\n".join(out)
+
+
+def _trim(messages: list[dict], ctx: int) -> list[dict]:
+    """Trim history roughly to fit the context (1 token ~ 3.5 chars)."""
+    budget = max(ctx - 256, 128) * 3
+    kept: list[dict] = []
+    used = 0
+    for msg in reversed(messages):
+        size = len(msg["content"]) + 16
+        if used + size > budget:
+            break
+        kept.append(msg)
+        used += size
+    kept.reverse()
+    return kept or messages[-1:]
+
+
+# -- API publik -----------------------------------------------------
+def ask(prompt: str, model: str = "instruct", max_tokens: int = 160,
+        temperature: float = 0.2, system: str | None = None,
+        stream: bool = False) -> str:
+    """Ask once, without keeping history."""
+    srv = Server.shared(model)
+    srv.start()
+    messages = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": prompt})
+    text = _format(messages)
+    if stream:
+        parts = []
+        for piece in srv.stream(text, max_tokens, temperature):
+            print(piece, end="", flush=True)
+            parts.append(piece)
+        print()
+        return "".join(parts).strip()
+    return srv.complete(text, max_tokens, temperature)
+
+
+def serve(model: str = "instruct", port: int | None = None,
+          ctx: int = 8192) -> int:
+    """Start the server detached so OpenCode can use it.
+
+    Returns the server PID. A healthy server already serving the same model
+    is reused.
+    """
+    target_port = port or PORTS.get(model, DEFAULT_PORT)
+    srv = Server(model=model, ctx=ctx, port=target_port)
+    if srv._healthy() and srv._serving_our_model():
+        pid = srv._recorded_pid()
+        if pid:
+            return pid
+    srv.start()
+    pid = srv._recorded_pid() or (srv.proc.pid if srv.proc else 0)
+    # do not terminate when this Python process exits
+    srv.proc = None
+    return pid
+
+
+def _router_healthy() -> bool:
+    try:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{ROUTER_PORT}/health", timeout=2
+        ) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _spawn_router() -> bool:
+    """Start the router if it is not alive. True if just started."""
+    with _port_lock(ROUTER_PORT):
+        pid_file = TMPDIR / f"qwenlib_{ROUTER_PORT}.pid"
+        if pid_file.is_file():
+            try:
+                if _alive(int(pid_file.read_text().strip())):
+                    return False
+            except (OSError, ValueError):
+                pass
+        if _router_healthy():
+            return False
+        env = os.environ.copy()
+        root = str(Path(__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = root + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        log = open(TMPDIR / f"qwenlib_{ROUTER_PORT}.log", "wb")
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "qwenlib", "--router", "--router-port", str(ROUTER_PORT)],
+            stdout=log, stderr=log, start_new_session=True, env=env,
+        )
+        pid_file.write_text(str(proc.pid))
+        (TMPDIR / f"qwenlib_{ROUTER_PORT}.model").write_text("router")
+        return True
+
+
+def _port_open(port: int) -> bool:
+    import socket
+    with socket.socket() as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _spawn_cloud() -> bool:
+    """Start the 9router cloud gateway if down (detached)."""
+    with _port_lock(CLOUD_PORT):
+        pid_file = TMPDIR / f"qwenlib_{CLOUD_PORT}.pid"
+        if _port_open(CLOUD_PORT):
+            return False
+        if pid_file.is_file():
+            try:
+                if _alive(int(pid_file.read_text().strip())):
+                    return False
+            except (OSError, ValueError):
+                pass
+        exe = shutil.which("9router")
+        if not exe:
+            return False
+        env = os.environ.copy()
+        log = open(TMPDIR / f"qwenlib_{CLOUD_PORT}.log", "wb")
+        proc = subprocess.Popen(
+            [exe, "--skip-update", "--no-browser", "--host", "127.0.0.1",
+             "-p", str(CLOUD_PORT)],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            start_new_session=True, env=env,
+        )
+        pid_file.write_text(str(proc.pid))
+        (TMPDIR / f"qwenlib_{CLOUD_PORT}.model").write_text("9router")
+        return True
+
+
+def ensure(ctx: int = 8192) -> list[str]:
+    """Start any model server that is down (without waiting).
+
+    Used when a shell opens / auto-start so OpenCode always has an endpoint.
+    Returns the list of models that were started.
+    """
+    started: list[str] = []
+    for model, port in PORTS.items():
+        srv = Server(model=model, ctx=ctx, port=port)
+        if srv.spawn():
+            srv.proc = None  # keep it alive after this process exits
+            started.append(model)
+    if _spawn_router():
+        started.append("router")
+    if _spawn_cloud():
+        started.append("9router")
+    return started
+
+
+def stop() -> bool:
+    """Stop shared servers, including leftovers recorded in pidfiles.
+
+    Returns True if anything was stopped.
+    """
+    stopped = False
+    if Server._instance:
+        Server._instance.stop()
+        Server._instance = None
+        Server._instance_model = None
+        stopped = True
+    pid_dirs = [
+        TMPDIR,
+        Path("/tmp"),
+        Path("/data/data/com.termux/files/usr/tmp"),
+    ]
+    for port in {DEFAULT_PORT, *PORTS.values(), ROUTER_PORT}:
+        pid_path = next(
+            (d / f"qwenlib_{port}.pid" for d in pid_dirs
+             if (d / f"qwenlib_{port}.pid").is_file()),
+            None,
+        )
+        if pid_path is None:
+            continue
+        try:
+            pid = int(pid_path.read_text().strip())
+        except (OSError, ValueError):
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(20):
+                time.sleep(0.25)
+                os.kill(pid, 0)
+        except (ProcessLookupError, PermissionError):
+            pass
+        pid_path.unlink(missing_ok=True)
+        Path(str(pid_path).replace(".pid", ".model")).unlink(missing_ok=True)
+        stopped = True
+    stopped = _kill_router() or stopped
+    stopped = _kill_orphans(signal.SIGTERM) or stopped
+    for _ in range(10):
+        if not _orphans():
+            break
+        time.sleep(0.5)
+    if _orphans():
+        _kill_orphans(signal.SIGKILL)
+        time.sleep(0.5)
+        stopped = True
+    return stopped
+
+
+def _router_pids() -> list[int]:
+    """PIDs of ``python -m qwenlib --router`` (checks argv, not shell names)."""
+    found: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            exe = Path(os.readlink(entry / "exe")).name
+            if not exe.startswith("python"):
+                continue
+            argv = (entry / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        args = [a.decode(errors="replace") for a in argv if a]
+        if "qwenlib" in args and "--router" in args:
+            found.append(int(entry.name))
+    return found
+
+
+def _kill_router() -> bool:
+    pids = _router_pids()
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    for _ in range(20):
+        if not _router_pids():
+            return bool(pids)
+        time.sleep(0.25)
+    for pid in _router_pids():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    return bool(pids)
+
+
+def _orphans() -> list[int]:
+    """Live llama-server PIDs (matched by the real executable)."""
+    found: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            exe = Path(os.readlink(entry / "exe")).name
+        except OSError:
+            continue
+        if exe == "llama-server":
+            found.append(int(entry.name))
+    return found
+
+
+def _kill_orphans(sig: int = signal.SIGTERM) -> bool:
+    """Kill llama-server processes missing from pidfiles (e.g. failed binds)."""
+    killed = False
+    for pid in _orphans():
+        try:
+            os.kill(pid, sig)
+            killed = True
+        except (ProcessLookupError, PermissionError):
+            pass
+    return killed
+
+
+class Chat:
+    """Multi-turn conversation with in-memory history."""
+
+    def __init__(self, model: str = "instruct", ctx: int = DEFAULT_CTX,
+                 system: str | None = None, temperature: float = 0.2) -> None:
+        self.model = model
+        self.ctx = ctx
+        self.temperature = temperature
+        self.messages: list[dict] = []
+        if system:
+            self.messages.append({"role": "system", "content": system})
+        self._srv = Server.shared(model)
+        self._srv.start()
+
+    def send(self, text: str, max_tokens: int = 200, stream: bool = False) -> str:
+        self.messages.append({"role": "user", "content": text})
+        trimmed = _trim(self.messages, self.ctx)
+        prompt = _format(trimmed)
+        if stream:
+            parts = []
+            for piece in self._srv.stream(prompt, max_tokens, self.temperature):
+                print(piece, end="", flush=True)
+                parts.append(piece)
+            print()
+            reply = "".join(parts).strip()
+        else:
+            reply = self._srv.complete(prompt, max_tokens, self.temperature)
+        if reply:
+            self.messages.append({"role": "assistant", "content": reply})
+        return reply
+
+    def reset(self) -> None:
+        system = [m for m in self.messages if m["role"] == "system"]
+        self.messages = system
+
+    def stop(self) -> None:
+        stop()
+
+    def __enter__(self) -> "Chat":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stop()

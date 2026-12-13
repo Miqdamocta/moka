@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwenlib"
+version = "0.1.0"
+description = "Klien lokal untuk Qwen 0.5B via llama-server (khusus perangkat ini)"
+requires-python = ">=3.10"
+readme = "README.md"
+
+[project.scripts]
+qwen = "qwenlib.__main__:main"
+
+[tool.setuptools]
+packages = ["qwenlib"]
