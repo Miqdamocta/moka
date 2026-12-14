@@ -9,6 +9,9 @@ description = "Local client for Qwen 2.5 0.5B via llama-server (this device)"
 requires-python = ">=3.10"
 readme = "README.md"
 
+[project.optional-dependencies]
+fast-rag = ["numpy>=1.26"]
+
 [project.scripts]
 moka = "moka.__main__:main"
 qwen = "moka.__main__:main"

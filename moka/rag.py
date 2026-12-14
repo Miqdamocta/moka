@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import math
 import os
 import re
 import socket
+import struct
 import time
 import urllib.error
 import urllib.request
@@ -33,6 +35,9 @@ CHUNK_CHARS = int(_env("RAG_CHUNK_CHARS", "900"))
 CHUNK_OVERLAP = int(_env("RAG_CHUNK_OVERLAP", "120"))
 MAX_FILE_BYTES = int(_env("RAG_MAX_FILE_BYTES", str(2 * 1024 * 1024)))
 MAX_INDEX_FILES = int(_env("RAG_MAX_INDEX_FILES", "300"))
+NUMPY_SEARCH_THRESHOLD = int(_env("RAG_NUMPY_SEARCH_THRESHOLD", "128"))
+NUMPY_BATCH_SIZE = int(_env("RAG_NUMPY_BATCH_SIZE", "512"))
+_VECTOR_MAGIC = b"MOKA\x00F32\x01"
 _TEXT_SUFFIXES = {
     ".txt", ".md", ".rst", ".py", ".js", ".ts", ".tsx", ".jsx", ".json",
     ".toml", ".yaml", ".yml", ".sh", ".html", ".css", ".sql", ".xml", ".csv",
@@ -187,11 +192,55 @@ def _store_chunks(db, source: str, text: str) -> int:
         "INSERT INTO chunks(source,digest,part,text,vector) VALUES(?,?,?,?,?)",
         [
             (source, digest, i, piece,
-             json.dumps(vector, separators=(",", ":")).encode())
+             _pack_vector(vector))
             for i, (piece, vector) in enumerate(zip(pieces, vectors))
         ],
     )
     return len(pieces)
+
+
+def _pack_vector(vector: list[float]) -> bytes:
+    """Store vectors as versioned little-endian float32 to reduce I/O."""
+    return _VECTOR_MAGIC + struct.pack(f"<{len(vector)}f", *vector)
+
+
+def _unpack_vector(raw: bytes) -> tuple[float, ...]:
+    """Read current binary vectors and legacy JSON vectors without migration."""
+    if raw.startswith(_VECTOR_MAGIC):
+        payload = raw[len(_VECTOR_MAGIC):]
+        if len(payload) % 4:
+            raise ValueError("invalid float32 vector payload")
+        return struct.unpack(f"<{len(payload) // 4}f", payload)
+    return tuple(json.loads(raw))
+
+
+def _numpy_batch_scores(raw_vectors: list[bytes], qvec: list[float]):
+    """Return vectorized cosine scores, or None when NumPy/data is unsuitable."""
+    if len(raw_vectors) < NUMPY_SEARCH_THRESHOLD:
+        return None
+    try:
+        import numpy as np
+    except Exception:
+        # NumPy is optional; broken/missing native wheels use the stdlib path.
+        return None
+    try:
+        if not all(raw.startswith(_VECTOR_MAGIC) for raw in raw_vectors):
+            return None
+        payloads = [raw[len(_VECTOR_MAGIC):] for raw in raw_vectors]
+        if not payloads or len({len(payload) for payload in payloads}) != 1:
+            return None
+        dimension = len(payloads[0]) // 4
+        if dimension == 0 or len(payloads[0]) != dimension * 4 or dimension != len(qvec):
+            return None
+        matrix = np.frombuffer(b"".join(payloads), dtype="<f4").reshape(-1, dimension)
+        query = np.asarray(qvec, dtype=np.float32)
+        query_norm = float(np.sqrt(np.einsum("i,i->", query, query))) or 1.0
+        dots = np.einsum("ij,j->i", matrix, query)
+        norms = np.sqrt(np.einsum("ij,ij->i", matrix, matrix))
+        norms[norms == 0] = 1.0
+        return (dots / (query_norm * norms)).tolist()
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def index_path(path: str, *, replace: bool = True) -> tuple[int, str]:
@@ -269,22 +318,35 @@ def search(query: str, limit: int = 5) -> list[dict]:
     qnorm = math.sqrt(sum(v * v for v in qvec)) or 1.0
     db = _connect()
     try:
-        rows = db.execute("SELECT source,part,text,vector FROM chunks").fetchall()
+        cursor = db.execute("SELECT source,part,text,vector FROM chunks")
+        top = []
+        position = 0
+        while rows := cursor.fetchmany(max(1, NUMPY_BATCH_SIZE)):
+            scores = _numpy_batch_scores([row[3] for row in rows], qvec)
+            if scores is None:
+                scores = []
+                for row in rows:
+                    vec = _unpack_vector(row[3])
+                    dot = sum(a * b for a, b in zip(qvec, vec))
+                    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+                    scores.append(dot / (qnorm * norm))
+            for row, score in zip(rows, scores):
+                result = {
+                    "source": row[0],
+                    "part": row[1],
+                    "text": row[2],
+                    "score": score,
+                }
+                entry = (score, -position, result)
+                if len(top) < limit:
+                    heapq.heappush(top, entry)
+                elif entry[:2] > top[0][:2]:
+                    heapq.heapreplace(top, entry)
+                position += 1
     finally:
         db.close()
-    results = []
-    for source, part, text, raw in rows:
-        vec = json.loads(raw)
-        dot = sum(a * b for a, b in zip(qvec, vec))
-        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
-        results.append({
-            "source": source,
-            "part": part,
-            "score": dot / (qnorm * norm),
-            "text": text,
-        })
-    results.sort(key=lambda row: row["score"], reverse=True)
-    return results[:limit]
+    top.sort(reverse=True)
+    return [entry[2] for entry in top]
 
 
 def stats() -> dict:
@@ -340,7 +402,7 @@ def remember(text: str, category: str = "general") -> int:
     try:
         cur = db.execute(
             "INSERT INTO memories(category,text,vector) VALUES(?,?,?)",
-            (category, text, json.dumps(vector, separators=(",", ":")).encode()),
+            (category, text, _pack_vector(vector)),
         )
         db.commit()
         return int(cur.lastrowid)
@@ -380,13 +442,22 @@ def search_memories(query: str, limit: int = 5) -> list[dict]:
     qvec = embed(query, query=True)
     qnorm = math.sqrt(sum(v * v for v in qvec)) or 1.0
     results = []
-    for memory_id, category, text, raw in rows:
-        vec = json.loads(raw)
-        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
-        score = sum(a * b for a, b in zip(qvec, vec)) / (qnorm * norm)
-        results.append({
-            "id": memory_id, "category": category, "text": text, "score": score
-        })
+    batch_size = max(1, NUMPY_BATCH_SIZE)
+    for start in range(0, len(rows), batch_size):
+        batch = rows[start:start + batch_size]
+        scores = _numpy_batch_scores([row[3] for row in batch], qvec)
+        if scores is None:
+            scores = []
+            for row in batch:
+                vec = _unpack_vector(row[3])
+                norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+                scores.append(sum(a * b for a, b in zip(qvec, vec)) / (qnorm * norm))
+        results.extend(
+            {
+                "id": row[0], "category": row[1], "text": row[2], "score": score
+            }
+            for row, score in zip(batch, scores)
+        )
     results.sort(key=lambda item: item["score"], reverse=True)
     return results[:max(1, min(int(limit), 10))]
 

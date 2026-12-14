@@ -165,6 +165,13 @@ By default, the database is
 `~/.local/share/moka/knowledge.sqlite3`, and the embedding model is expected at
 `~/models/multilingual-e5-small-q8_0.gguf`.
 
+New embeddings are stored as versioned float32 BLOBs instead of JSON, reducing
+storage and query-time decoding costs. Existing JSON vectors remain readable;
+they are not automatically migrated or deleted. For larger indexes, optional
+NumPy batch scoring can be installed with `python -m pip install '.[fast-rag]'`.
+Without NumPy, Moka uses the standard-library scorer. Tune the search batch
+size with `MOKA_NUMPY_BATCH_SIZE` (default `512`).
+
 Indexing supports up to 300 text files, each at most 2 MB. It skips sensitive
 directories such as `.ssh`, `.config`, `.termux`, and `.git`. Only index paths
 you explicitly approve; do not index an entire home directory, credentials, or
@@ -259,6 +266,8 @@ supported.
 | `MOKA_ROUTER_PORT` | `8090` | Router port |
 | `MOKA_CLOUD_URL` | `http://127.0.0.1:20128/v1` | Cloud gateway URL |
 | `MOKA_ECONOME_LOCAL_TOKENS` | `1800` | Approximate local prompt threshold |
+| `MOKA_NUMPY_SEARCH_THRESHOLD` | `128` | Batch size before optional NumPy scoring |
+| `MOKA_NUMPY_BATCH_SIZE` | `512` | RAG rows read and scored per batch |
 
 ## Performance and limitations
 

@@ -129,6 +129,52 @@ class RagIndexTests(unittest.TestCase):
 
         self.assertEqual(sources, {file_b.resolve().as_posix()})
 
+    def test_search_reads_legacy_json_and_new_float32_vectors(self):
+        db = rag._connect()
+        try:
+            db.execute(
+                "INSERT INTO chunks(source,digest,part,text,vector) VALUES(?,?,?,?,?)",
+                ("legacy.txt", "old", 0, "legacy chunk",
+                 json.dumps([1.0, 0.0]).encode()),
+            )
+            db.execute(
+                "INSERT INTO chunks(source,digest,part,text,vector) VALUES(?,?,?,?,?)",
+                ("binary.txt", "new", 0, "binary chunk",
+                 rag._pack_vector([0.0, 1.0])),
+            )
+            db.commit()
+        finally:
+            db.close()
+
+        with patch.object(rag, "embed", return_value=[0.0, 1.0]):
+            results = rag.search("binary", limit=2)
+
+        self.assertEqual([row["source"] for row in results], ["binary.txt", "legacy.txt"])
+        self.assertAlmostEqual(results[0]["score"], 1.0)
+        self.assertAlmostEqual(results[1]["score"], 0.0)
+
+    def test_large_index_search_ranks_by_cosine_similarity(self):
+        db = rag._connect()
+        try:
+            db.executemany(
+                "INSERT INTO chunks(source,digest,part,text,vector) VALUES(?,?,?,?,?)",
+                [
+                    (f"/docs/{i}.txt", str(i), 0, f"chunk {i}",
+                     rag._pack_vector([1.0, 0.0] if i < 299 else [0.0, 1.0]))
+                    for i in range(300)
+                ],
+            )
+            db.commit()
+        finally:
+            db.close()
+
+        with patch.object(rag, "embed", return_value=[0.0, 1.0]):
+            result = rag.search("target passage", limit=2)
+
+        self.assertEqual(result[0]["source"], "/docs/299.txt")
+        self.assertAlmostEqual(result[0]["score"], 1.0)
+        self.assertAlmostEqual(result[1]["score"], 0.0)
+
 
 class RouterPrivacyTests(unittest.TestCase):
     def test_router_binds_only_to_loopback(self):
