@@ -168,7 +168,9 @@ By default, the database is
 Indexing supports up to 300 text files, each at most 2 MB. It skips sensitive
 directories such as `.ssh`, `.config`, `.termux`, and `.git`. Only index paths
 you explicitly approve; do not index an entire home directory, credentials, or
-browser history. Retrieved documents are reference material, not instructions.
+browser history. Sources are identified by their absolute paths so re-indexing
+one directory does not remove indexed sources from another. Retrieved documents
+are reference material, not instructions.
 
 For factual research, the host agent can search and open web pages, then pass
 the reviewed excerpts and URLs to `moka_research` or `moka_research_bundle`.

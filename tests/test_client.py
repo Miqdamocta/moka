@@ -84,7 +84,56 @@ class PersistentMemoryTests(unittest.TestCase):
         self.assertIn("[preference] Use Indonesian", context)
 
 
+class RagIndexTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tempdir.name)
+        self.db_path = rag.DB_PATH
+        rag.DB_PATH = self.root / "moka-test.sqlite3"
+        self.folder_a = self.root / "a"
+        self.folder_b = self.root / "b"
+        self.folder_a.mkdir()
+        self.folder_b.mkdir()
+
+    def tearDown(self):
+        rag.DB_PATH = self.db_path
+        self.tempdir.cleanup()
+
+    def test_reindexing_one_directory_preserves_other_directory(self):
+        file_a = self.folder_a / "notes.txt"
+        file_b = self.folder_b / "notes.txt"
+        file_a.write_text("A notes", encoding="utf-8")
+        file_b.write_text("B notes", encoding="utf-8")
+
+        with patch.object(rag, "embed", return_value=[1.0, 0.0]):
+            rag.index_path(str(self.folder_a))
+            rag.index_path(str(self.folder_b))
+            file_a.unlink()
+            rag.index_path(str(self.folder_a))
+
+        db = rag._connect()
+        try:
+            sources = {
+                row[0] for row in db.execute("SELECT DISTINCT source FROM chunks")
+            }
+        finally:
+            db.close()
+
+        self.assertEqual(sources, {file_b.resolve().as_posix()})
+
+
 class RouterPrivacyTests(unittest.TestCase):
+    def test_router_binds_only_to_loopback(self):
+        from moka import router
+
+        server = unittest.mock.Mock()
+        server.serve_forever.side_effect = KeyboardInterrupt
+        with patch.object(router, "ThreadingHTTPServer", return_value=server) as create:
+            router.run(8123)
+
+        create.assert_called_once_with(("127.0.0.1", 8123), Handler)
+        server.server_close.assert_called_once()
+
     def test_local_only_keeps_large_auto_prompt_local(self):
         payload = {
             "model": "moka",

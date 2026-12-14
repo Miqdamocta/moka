@@ -167,10 +167,9 @@ def _chunks(text: str):
 
 
 def _source_name(path: Path, root: Path) -> str:
-    try:
-        return path.resolve().relative_to(root.resolve()).as_posix()
-    except ValueError:
-        return str(path.resolve())
+    # Absolute source IDs avoid collisions between directories containing
+    # identically named files and let re-indexing delete only its own tree.
+    return path.resolve().as_posix()
 
 
 def _store_chunks(db, source: str, text: str) -> int:
@@ -243,8 +242,10 @@ def index_path(path: str, *, replace: bool = True) -> tuple[int, str]:
             except (OSError, UnicodeError):
                 continue
         if target.is_dir() and replace:
+            root_prefix = root.as_posix().rstrip("/") + "/"
             existing = {
                 row[0] for row in db.execute("SELECT DISTINCT source FROM chunks")
+                if row[0].startswith(root_prefix)
             }
             current = {_source_name(file, root) for file in files}
             removed = existing - current
