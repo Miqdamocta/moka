@@ -174,6 +174,20 @@ Routing tetap satu request pada satu waktu (bukan paralel). Prompt panjang
 otomatis pindah ke cloud, jadi kualitas tidak dibatasi 0.5B — tetapi berarti
 keluar dari perangkat.
 
+## Memori persisten dan perpustakaan lokal
+
+Memori pribadi hanya disimpan setelah diminta secara eksplisit; percakapan
+tidak dipelajari atau disimpan otomatis. Gunakan tool MCP:
+
+- `moka_remember` untuk menyimpan satu fakta/preferensi lokal.
+- `moka_memories` untuk meninjau apa yang tersimpan.
+- `moka_forget_memory` untuk menghapus satu memori berdasarkan ID.
+
+Saat menjawab lewat API `ask()` atau `Chat`, Moka mencari hingga tiga memori
+yang relevan dan menambahkannya sebagai konteks. Memori tetap berada di SQLite
+lokal; pencarian semantik menjalankan embedder lokal. Untuk referensi panjang,
+gunakan perpustakaan dokumen RAG (`moka_index`/`moka_save_research`) terpisah.
+
 ## MCP
 
 `python -m moka.mcp` menjalankan server MCP (stdio, stdlib saja). Saat start ia
@@ -190,6 +204,9 @@ Tool yang tersedia:
 | `moka_search` | cari potongan rujukan secara semantik (Indonesia/multibahasa) |
 | `moka_knowledge_status` | jumlah sumber/chunk dalam SQLite |
 | `moka_forget_source` | hapus satu sumber dari indeks |
+| `moka_remember` | simpan memori pribadi atas permintaan eksplisit |
+| `moka_memories` | tinjau memori yang tersimpan |
+| `moka_forget_memory` | hapus memori berdasarkan ID |
 | `moka_save_research` | simpan teks browser/cloud yang disetujui beserta URL |
 | `moka_research_bundle` | gabungkan hasil RAG dengan kutipan browser untuk grounding |
 | `moka_research` | otomatis cari RAG lokal + snippet web untuk pertanyaan faktual |

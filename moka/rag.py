@@ -57,6 +57,15 @@ def _connect():
         )"""
     )
     db.execute("CREATE INDEX IF NOT EXISTS chunks_source ON chunks(source)")
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS memories (
+            id INTEGER PRIMARY KEY,
+            category TEXT NOT NULL DEFAULT 'general',
+            text TEXT NOT NULL,
+            vector BLOB NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )"""
+    )
     db.commit()
     return db
 
@@ -283,9 +292,15 @@ def stats() -> dict:
         chunks, sources = db.execute(
             "SELECT COUNT(*), COUNT(DISTINCT source) FROM chunks"
         ).fetchone()
+        memories = db.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
     finally:
         db.close()
-    return {"chunks": chunks, "sources": sources, "database": str(DB_PATH)}
+    return {
+        "chunks": chunks,
+        "sources": sources,
+        "memories": memories,
+        "database": str(DB_PATH),
+    }
 
 
 def forget(source: str) -> int:
@@ -311,3 +326,75 @@ def index_text(text: str, source: str) -> tuple[int, str]:
     finally:
         db.close()
     return count, str(DB_PATH)
+
+
+def remember(text: str, category: str = "general") -> int:
+    """Persist an explicitly approved personal memory."""
+    text = text.strip()
+    category = category.strip() or "general"
+    if not text:
+        raise MokaError("memory text is required")
+    vector = embed(text)
+    db = _connect()
+    try:
+        cur = db.execute(
+            "INSERT INTO memories(category,text,vector) VALUES(?,?,?)",
+            (category, text, json.dumps(vector, separators=(",", ":")).encode()),
+        )
+        db.commit()
+        return int(cur.lastrowid)
+    finally:
+        db.close()
+
+
+def list_memories(limit: int = 100) -> list[dict]:
+    db = _connect()
+    try:
+        rows = db.execute(
+            "SELECT id,category,text,created_at FROM memories ORDER BY id DESC LIMIT ?",
+            (max(1, min(int(limit), 500)),),
+        ).fetchall()
+        return [
+            {"id": row[0], "category": row[1], "text": row[2], "created_at": row[3]}
+            for row in rows
+        ]
+    finally:
+        db.close()
+
+
+def search_memories(query: str, limit: int = 5) -> list[dict]:
+    query = query.strip()
+    if not query:
+        return []
+    db = _connect()
+    try:
+        count = db.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+        if not count:
+            return []
+        rows = db.execute(
+            "SELECT id,category,text,vector FROM memories"
+        ).fetchall()
+    finally:
+        db.close()
+    qvec = embed(query, query=True)
+    qnorm = math.sqrt(sum(v * v for v in qvec)) or 1.0
+    results = []
+    for memory_id, category, text, raw in rows:
+        vec = json.loads(raw)
+        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+        score = sum(a * b for a, b in zip(qvec, vec)) / (qnorm * norm)
+        results.append({
+            "id": memory_id, "category": category, "text": text, "score": score
+        })
+    results.sort(key=lambda item: item["score"], reverse=True)
+    return results[:max(1, min(int(limit), 10))]
+
+
+def forget_memory(memory_id: int) -> bool:
+    db = _connect()
+    try:
+        cur = db.execute("DELETE FROM memories WHERE id=?", (int(memory_id),))
+        db.commit()
+        return cur.rowcount > 0
+    finally:
+        db.close()

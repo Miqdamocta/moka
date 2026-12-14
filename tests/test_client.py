@@ -1,7 +1,10 @@
 import unittest
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
-from moka.client import PORTS, Server
+from moka.client import PORTS, Server, _memory_context
+from moka import rag
 
 
 class ServerSharingTests(unittest.TestCase):
@@ -38,6 +41,40 @@ class ServerSharingTests(unittest.TestCase):
         stop.assert_not_called()
         self.assertIn("instruct", Server._instances)
         self.assertIs(Server._instances["instruct"], instruct)
+
+
+class PersistentMemoryTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.db_path = rag.DB_PATH
+        rag.DB_PATH = Path(self.tempdir.name) / "moka-test.sqlite3"
+
+    def tearDown(self):
+        rag.DB_PATH = self.db_path
+        self.tempdir.cleanup()
+
+    def test_memory_is_explicit_retrievable_and_deletable(self):
+        with patch.object(rag, "embed", return_value=[1.0, 0.0]):
+            memory_id = rag.remember("Prefers concise Indonesian replies", "preference")
+            found = rag.search_memories("response preference", limit=3)
+
+        self.assertEqual(found[0]["id"], memory_id)
+        self.assertEqual(found[0]["text"], "Prefers concise Indonesian replies")
+        self.assertEqual(rag.list_memories()[0]["category"], "preference")
+        self.assertTrue(rag.forget_memory(memory_id))
+        self.assertEqual(rag.list_memories(), [])
+
+    def test_ask_context_uses_only_retrieved_saved_memories(self):
+        with patch(
+            "moka.rag.search_memories",
+            return_value=[{
+                "category": "preference",
+                "text": "Use Indonesian",
+                "score": 0.8,
+            }],
+        ):
+            context = _memory_context("language preference")
+        self.assertIn("[preference] Use Indonesian", context)
 
 
 if __name__ == "__main__":

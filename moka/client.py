@@ -365,6 +365,27 @@ def _trim(messages: list[dict], ctx: int) -> list[dict]:
     return kept or messages[-1:]
 
 
+def _memory_context(query: str) -> str:
+    try:
+        from .rag import search_memories
+
+        memories = [
+            item for item in search_memories(query, limit=3)
+            if item["score"] >= 0.25
+        ]
+    except (MokaError, OSError, ValueError):
+        return ""
+    if not memories:
+        return ""
+    return (
+        "Relevant saved memories (user-approved; use only if applicable):\n"
+        + "\n".join(
+            f"- [{item['category']}] {item['text'][:600]}"
+            for item in memories
+        )
+    )
+
+
 # -- API publik -----------------------------------------------------
 def ask(prompt: str, model: str = "instruct", max_tokens: int = 160,
         temperature: float = 0.2, system: str | None = None,
@@ -372,10 +393,13 @@ def ask(prompt: str, model: str = "instruct", max_tokens: int = 160,
     """Ask once, without keeping history."""
     srv = Server.shared(model)
     srv.start()
+    memory_context = _memory_context(prompt)
     messages = []
     if system:
         messages.append({"role": "system", "content": system})
-    messages.append({"role": "user", "content": prompt})
+    messages.append({"role": "user", "content": (
+        f"{memory_context}\n\n{prompt}" if memory_context else prompt
+    )})
     text = _format(messages)
     if stream:
         parts = []
@@ -663,6 +687,18 @@ class Chat:
     def send(self, text: str, max_tokens: int = 200, stream: bool = False) -> str:
         self.messages.append({"role": "user", "content": text})
         trimmed = _trim(self.messages, self.ctx)
+        memory_context = _memory_context(text)
+        if memory_context:
+            system_index = next(
+                (i for i, message in enumerate(trimmed)
+                 if message["role"] == "system"),
+                None,
+            )
+            memory_message = {"role": "system", "content": memory_context}
+            if system_index is None:
+                trimmed.insert(0, memory_message)
+            else:
+                trimmed.insert(system_index + 1, memory_message)
         prompt = _format(trimmed)
         if stream:
             parts = []
