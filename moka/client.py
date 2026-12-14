@@ -62,7 +62,7 @@ def _default_model_dir() -> Path:
 
 MODEL_DIR = Path(_env("MODEL_DIR") or _default_model_dir())
 DEFAULT_PORT = int(_env("PORT", "8081"))
-DEFAULT_CTX = int(_env("CTX", "1024"))
+DEFAULT_CTX = int(_env("CTX", "8192"))
 REPEAT_PENALTY = float(_env("REPEAT_PENALTY", "1.15"))
 TOP_P = float(_env("TOP_P", "0.9"))
 THREADS = _env("THREADS", "1")
@@ -123,6 +123,8 @@ def _post(url: str, payload: dict, timeout: float) -> dict:
 class Server:
     """A shared llama-server process."""
 
+    _instances: dict[str, "Server"] = {}
+    # Compatibility attributes for callers that inspected the former singleton.
     _instance: "Server | None" = None
     _instance_model: str | None = None
 
@@ -195,9 +197,9 @@ class Server:
                 recorded = self.model_path.read_text().strip()
             except OSError:
                 recorded = ""
-            if recorded in {"", self.model}:
+            if recorded in {"", self.model} and self._healthy():
                 return False
-            # pidfile belongs to another model: stop it and restart
+            # Reap stale/unhealthy instances or a pidfile for another model.
             self._kill_recorded()
             time.sleep(0.5)
         if self._healthy():
@@ -268,18 +270,23 @@ class Server:
         self.proc = None
         self.pid_path.unlink(missing_ok=True)
         self.model_path.unlink(missing_ok=True)
+        if self._instances.get(self.model) is self:
+            self._instances.pop(self.model, None)
+        if self._instance is self:
+            self._instance = None
+            self._instance_model = None
 
     # -- shared instance -------------------------------------------
     @classmethod
     def shared(cls, model: str) -> "Server":
-        """Reuse the same server; restart when the model differs."""
-        if cls._instance and cls._instance_model != model:
-            cls._instance.stop()
-            cls._instance = None
-        if cls._instance is None:
-            cls._instance = cls(model=model)
-            cls._instance_model = model
-        return cls._instance
+        """Reuse an independent client instance for each model."""
+        instance = cls._instances.get(model)
+        if instance is None:
+            instance = cls(model=model, port=PORTS.get(model, DEFAULT_PORT))
+            cls._instances[model] = instance
+        cls._instance = instance
+        cls._instance_model = model
+        return instance
 
     # -- inference --------------------------------------------------
     def complete(self, prompt: str, max_tokens: int = 160,
@@ -521,7 +528,14 @@ def stop() -> bool:
     Returns True if anything was stopped.
     """
     stopped = False
-    if Server._instance:
+    if Server._instances:
+        for instance in list(Server._instances.values()):
+            instance.stop()
+        Server._instances.clear()
+        Server._instance = None
+        Server._instance_model = None
+        stopped = True
+    elif Server._instance:
         Server._instance.stop()
         Server._instance = None
         Server._instance_model = None
