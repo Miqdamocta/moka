@@ -151,15 +151,17 @@ Tool calling dimatikan (`"tools": false`) karena model 0.5B tidak andal.
 |---|---|
 | `moka` / `econome` / `auto`, prompt kecil | lokal: instruct (teks) / coder (kode) — deterministik, tanpa round-robin |
 | `moka`, prompt > `MOKA_ECONOME_LOCAL_TOKENS` | 9router `eco` (kecuali local-only) |
-| `moka` dengan `tools` | 9router `eco` |
+| `moka` dengan `tools` | router mengeksekusi tool Moka lokal yang diizinkan |
 | `moka-instruct` / `moka-coder` / `instruct` / `coder` | lokal, paksa |
 | `qwen-instruct` / `qwen-coder` (lama) | lokal, paksa |
 | `9router/<id>` | 9router, prefiks dibuang |
 | id cloud lain (mis. `gemini/gemini-3.1-flash-lite`) | 9router apa adanya |
 | lokal gagal saat `moka` | cloud `eco`, `X-Moka-Fallback: 1` |
 
-Dalam local-only, route cloud dan fallback cloud dinonaktifkan. Permintaan
-dengan tools atau model cloud eksplisit dikembalikan sebagai HTTP 403.
+Router hanya menyediakan tool baca/status Moka (`moka_status`, `moka_search`,
+`moka_knowledge_status`, `moka_memories`) dan memakai prompt ringkas untuk
+mengurangi latensi model kecil. Tool tulis/hapus, kontrol server, MPD/browser,
+serta review cloud tidak diteruskan ke model lokal.
 
 Header respons: `X-Moka-Route`, `X-Moka-Model` (dan versi `X-Qwen-*` untuk
 kompatibilitas).
@@ -178,7 +180,8 @@ Kedua flag `--local-only`/`--allow-cloud` pada `--ensure` me-restart router
 saja agar kebijakan baru langsung berlaku; gunakan `--allow-cloud` untuk
 mengembalikan routing cloud normal.
 Dalam mode ini prompt besar tetap diarahkan lokal, permintaan tools/cloud
-ditolak dengan jelas, dan kegagalan lokal tidak fallback ke cloud.
+memakai allowlist lokal, model cloud eksplisit ditolak dengan HTTP 403, dan
+kegagalan lokal tidak fallback ke cloud.
 `moka --stop` mematikan model lokal + router; 9router dibiarkan hidup karena
 dipakai provider OpenCode `9router`.
 

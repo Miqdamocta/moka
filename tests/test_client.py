@@ -1,6 +1,8 @@
-import unittest
+import io
+import json
 import tempfile
 import threading
+import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -9,7 +11,7 @@ from http.server import ThreadingHTTPServer
 
 from moka.client import PORTS, Server, _memory_context
 from moka import rag
-from moka.router import Handler, plan
+from moka.router import Handler, _compact_tool_messages, plan
 
 
 class ServerSharingTests(unittest.TestCase):
@@ -95,7 +97,7 @@ class RouterPrivacyTests(unittest.TestCase):
         with patch.dict("os.environ", {"MOKA_LOCAL_ONLY": "true"}):
             self.assertEqual(
                 plan({"model": "moka", "messages": [], "tools": [{"name": "x"}]})[0],
-                "blocked",
+                "local-tools",
             )
             self.assertEqual(
                 plan({"model": "9router/eco", "messages": []})[0],
@@ -106,8 +108,33 @@ class RouterPrivacyTests(unittest.TestCase):
         with patch.dict("os.environ", {}, clear=True):
             self.assertEqual(
                 plan({"model": "moka", "messages": [], "tools": [{"name": "x"}]}),
-                ("cloud", "eco"),
+                ("local-tools", "instruct"),
             )
+            self.assertEqual(
+                plan({"model": "gemini/gemini-test", "messages": []}),
+                ("cloud", "gemini/gemini-test"),
+            )
+
+    def test_system_tool_schema_does_not_force_coder(self):
+        payload = {
+            "model": "moka",
+            "messages": [
+                {"role": "system", "content": "Use Python functions and code."},
+                {"role": "user", "content": "Check the Moka status."},
+            ],
+            "tools": [{"type": "function"}],
+        }
+        self.assertEqual(plan(payload), ("local-tools", "instruct"))
+
+    def test_local_tool_context_drops_large_provider_system_prompt(self):
+        compact = _compact_tool_messages([
+            {"role": "system", "content": "x" * 8000},
+            {"role": "user", "content": "Check status"},
+        ])
+        self.assertEqual(compact[0]["role"], "system")
+        self.assertLess(len(compact[0]["content"]), 300)
+        self.assertEqual(compact[-1], {"role": "user", "content": "Check status"})
+        self.assertLess(sum(len(message["content"]) for message in compact), 1000)
 
     def test_local_failure_does_not_fallback_to_cloud(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -131,6 +158,103 @@ class RouterPrivacyTests(unittest.TestCase):
                 error.exception.close()
         thread.join(timeout=3)
         server.server_close()
+
+    def test_router_executes_only_allowlisted_local_tool_calls(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.handle_request, daemon=True)
+        tool_response = {
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {
+                            "name": "moka_status",
+                            "arguments": "{}",
+                        },
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        }
+        class FakeResponse:
+            status = 200
+
+            def __init__(self, value):
+                self.value = value
+
+            def read(self):
+                import json
+                return json.dumps(self.value).encode()
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with (
+                patch.dict("os.environ", {}, clear=True),
+                patch("moka.router.ROUTER_LOG", Path(tempdir) / "router.log"),
+                patch("moka.router._port_open", return_value=False),
+                patch("moka.router.ensure_model") as ensure_model,
+                patch.object(
+                    Handler, "_forward",
+                    return_value=FakeResponse(tool_response),
+                ) as forward,
+                patch.object(Handler, "_run_local_tool", return_value="instruct :8081 up") as run_tool,
+            ):
+                thread.start()
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
+                    data=(
+                        b'{"model":"moka","messages":[{"role":"user",'
+                        b'"content":"Check Moka status"}],"tools":[{"type":"function"}]}'
+                    ),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(request, timeout=3) as response:
+                    body = json.loads(response.read())
+                    self.assertEqual(response.headers["X-Moka-Route"], "local-tools")
+                self.assertEqual(
+                    body["choices"][0]["message"]["content"],
+                    "instruct :8081 up",
+                )
+                self.assertEqual(forward.call_count, 1)
+                ensure_model.assert_called_once_with("instruct")
+                run_tool.assert_called_once_with("moka_status", "{}")
+        thread.join(timeout=3)
+        server.server_close()
+
+    def test_tool_result_is_formatted_as_sse_when_requested(self):
+        handler = object.__new__(Handler)
+        handler.wfile = io.BytesIO()
+        handler.close_connection = False
+        with (
+            patch.object(Handler, "send_response") as send_response,
+            patch.object(Handler, "send_header") as send_header,
+            patch.object(Handler, "end_headers") as end_headers,
+        ):
+            handler._relay_local_tool_result(
+                200,
+                json.dumps({
+                    "id": "test",
+                    "model": "moka-instruct",
+                    "choices": [{
+                        "message": {"role": "assistant", "content": "All good."},
+                        "finish_reason": "stop",
+                    }],
+                }).encode(),
+                "instruct",
+                True,
+            )
+        self.assertEqual(send_response.call_args.args[0], 200)
+        self.assertIn("text/event-stream", [
+            call.args[1] for call in send_header.call_args_list
+            if call.args[0] == "Content-Type"
+        ])
+        self.assertIn("data: [DONE]", handler.wfile.getvalue().decode())
+        end_headers.assert_called_once()
 
 
 if __name__ == "__main__":
