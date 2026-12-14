@@ -1,5 +1,6 @@
 import io
 import json
+import importlib
 import tempfile
 import threading
 import unittest
@@ -12,6 +13,13 @@ from http.server import ThreadingHTTPServer
 from moka.client import PORTS, Server, _memory_context
 from moka import rag
 from moka.router import Handler, _compact_tool_messages, plan
+
+
+class PackageCompatibilityTests(unittest.TestCase):
+    def test_runtime_modules_import_without_third_party_python_packages(self):
+        for module in ("moka", "moka.client", "moka.rag", "moka.router", "moka.mcp"):
+            with self.subTest(module=module):
+                importlib.import_module(module)
 
 
 class ServerSharingTests(unittest.TestCase):
