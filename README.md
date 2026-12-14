@@ -1,9 +1,9 @@
-# moka
+# Moka
 
 Klien lokal + router untuk model **Qwen 2.5 0.5B** (Instruct & Coder) lewat
 `llama-server`, dioptimalkan untuk perangkat ini (2 core besar, 1 thread).
 
-Nama proyeknya **moka**; Qwen adalah nama model milik Alibaba (Apache-2.0) dan
+Nama proyeknya **Moka**; Qwen adalah nama model milik Alibaba (Apache-2.0) dan
 hanya disebut untuk menjelaskan model yang dijalankan.
 
 Tanpa dependensi eksternal — hanya Python standard library.
