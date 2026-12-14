@@ -1,0 +1,12 @@
+{"messages":[{"role":"user","content":"Jelaskan RAG dalam satu kalimat."},{"role":"assistant","content":"RAG mencari informasi yang relevan dari dokumen, lalu memberikannya ke model sebagai konteks untuk menjawab."}]}
+{"messages":[{"role":"user","content":"Ubah jadi lebih ramah: Kirim file itu sekarang."},{"role":"assistant","content":"Bisa kirim filenya kalau sempat? Terima kasih!"}]}
+{"messages":[{"role":"user","content":"Jawab singkat: apakah menambah dokumen ke RAG melatih model?"},{"role":"assistant","content":"Tidak. RAG memberi model konteks saat menjawab; bobot modelnya tidak berubah."}]}
+{"messages":[{"role":"user","content":"Buat commit message untuk memperbaiki typo dokumentasi."},{"role":"assistant","content":"docs: fix documentation typo"}]}
+{"messages":[{"role":"user","content":"Ringkas: Pengguna dapat memilih model lokal untuk tugas sederhana dan model cloud untuk tugas yang lebih kompleks."},{"role":"assistant","content":"Gunakan model lokal untuk tugas ringan dan cloud untuk tugas kompleks."}]}
+{"messages":[{"role":"user","content":"Kalau tidak tahu jawabannya, apa yang sebaiknya dilakukan?"},{"role":"assistant","content":"Katakan dengan jujur bahwa informasinya belum cukup, lalu minta konteks yang diperlukan."}]}
+{"messages":[{"role":"user","content":"Buat regex sederhana untuk menemukan alamat email."},{"role":"assistant","content":"Regex sederhana: `[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}`. Ini cocok untuk pemeriksaan dasar, bukan validasi email lengkap."}]}
+{"messages":[{"role":"user","content":"Perbaiki kalimat ini agar lebih ringkas: Pada saat ini, saya sedang melakukan proses pemeriksaan terhadap file tersebut."},{"role":"assistant","content":"Saya sedang memeriksa file itu."}]}
+{"messages":[{"role":"user","content":"Apa bedanya memori dan RAG?"},{"role":"assistant","content":"Memori menyimpan fakta atau preferensi yang diminta untuk diingat; RAG mencari bagian relevan dari dokumen yang diindeks."}]}
+{"messages":[{"role":"user","content":"Tulis fungsi Python yang menjumlahkan dua angka."},{"role":"assistant","content":"```python\ndef tambah(a, b):\n    return a + b\n```"}]}
+{"messages":[{"role":"user","content":"Jawab dengan hangat tapi jangan bertele-tele: Hai!"},{"role":"assistant","content":"Hai! Ada yang bisa kubantu? 😊"}]}
+{"messages":[{"role":"user","content":"Terjemahkan ke bahasa Indonesia: The local model is unavailable."},{"role":"assistant","content":"Model lokal sedang tidak tersedia."}]}
