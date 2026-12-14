@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 from .client import Chat, MokaError, ask, ensure, serve, stop
@@ -45,9 +46,19 @@ def main(argv: list[str] | None = None) -> int:
                    help="run the OpenAI-compatible router in the foreground")
     p.add_argument("--router-port", type=int, default=8090,
                    help="router port (default 8090)")
+    p.add_argument("--local-only", action="store_true",
+                   help="disable cloud routing for this command/router")
+    p.add_argument("--allow-cloud", action="store_true",
+                   help="restart the router with normal cloud routing enabled")
     p.add_argument("--ctx", type=int, default=8192,
                    help="context size for --serve (default 8192)")
     args = p.parse_args(argv)
+    if args.local_only and args.allow_cloud:
+        p.error("--local-only and --allow-cloud cannot be used together")
+    if args.local_only:
+        os.environ["MOKA_LOCAL_ONLY"] = "1"
+    elif args.allow_cloud:
+        os.environ.pop("MOKA_LOCAL_ONLY", None)
 
     if args.router:
         from .router import run
@@ -87,6 +98,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.ensure:
         try:
+            if args.local_only or args.allow_cloud:
+                from .client import _kill_router
+
+                _kill_router()
             started = ensure(ctx=args.ctx)
         except MokaError as exc:
             print(f"ensure: {exc}", file=sys.stderr)

@@ -94,6 +94,12 @@ def _local_model(prompt: str) -> str:
     return "coder" if _looks_like_code(prompt) else "instruct"
 
 
+def _local_only() -> bool:
+    return os.environ.get("MOKA_LOCAL_ONLY", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
 def _write_route_log(payload: dict, kind: str, model: str, path: str) -> None:
     """Record routing metadata without storing prompt or message content."""
     try:
@@ -116,11 +122,15 @@ def _write_route_log(payload: dict, kind: str, model: str, path: str) -> None:
 
 
 def plan(payload: dict) -> tuple[str, str]:
-    """Decide the route: (kind, model). kind = local | cloud."""
+    """Decide the route: (kind, model). kind = local | cloud | blocked."""
     requested = str(payload.get("model") or "moka").strip()
     low = requested.lower()
 
     if low in ("", "auto", "moka", "econome", "qwen"):
+        if _local_only():
+            if payload.get("tools"):
+                return "blocked", "tool calls are unavailable in local-only mode"
+            return "local", _local_model(_prompt_text(payload))
         if payload.get("tools"):
             return "cloud", CLOUD_ECO
         if _estimate_tokens(payload) > LOCAL_TOKEN_LIMIT:
@@ -131,6 +141,8 @@ def plan(payload: dict) -> tuple[str, str]:
         name = LEGACY_ALIASES.get(low) or ALIASES.get(low, low)
         return "local", name if name in PORTS else low
 
+    if _local_only():
+        return "blocked", "cloud models are unavailable in local-only mode"
     if low.startswith("9router/"):
         return "cloud", requested.split("/", 1)[1]
 
@@ -191,6 +203,8 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _cloud_models(limit: int = 0) -> list:
+        if _local_only():
+            return []
         try:
             req = urllib.request.Request(
                 f"{CLOUD_URL}/models",
@@ -258,6 +272,9 @@ class Handler(BaseHTTPRequestHandler):
 
         kind, model = plan(payload)
         _write_route_log(payload, kind, model, self.path)
+        if kind == "blocked":
+            self._json(403, {"error": {"message": model}})
+            return
         path = self.path
         if kind == "local":
             if model not in PORTS:
@@ -274,6 +291,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 resp = self._forward(f"http://127.0.0.1:{port}{path}", body, auth=False)
             except Exception as exc:
+                if _local_only():
+                    self._json(503, {"error": {"message": f"local {model} failed: {exc}"}})
+                    return
                 # local failed → fall back to the cloud
                 try:
                     payload["model"] = CLOUD_ECO

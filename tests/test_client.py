@@ -1,10 +1,15 @@
 import unittest
 import tempfile
+import threading
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest.mock import patch
+from http.server import ThreadingHTTPServer
 
 from moka.client import PORTS, Server, _memory_context
 from moka import rag
+from moka.router import Handler, plan
 
 
 class ServerSharingTests(unittest.TestCase):
@@ -75,6 +80,57 @@ class PersistentMemoryTests(unittest.TestCase):
         ):
             context = _memory_context("language preference")
         self.assertIn("[preference] Use Indonesian", context)
+
+
+class RouterPrivacyTests(unittest.TestCase):
+    def test_local_only_keeps_large_auto_prompt_local(self):
+        payload = {
+            "model": "moka",
+            "messages": [{"role": "user", "content": "x" * 9000}],
+        }
+        with patch.dict("os.environ", {"MOKA_LOCAL_ONLY": "1"}):
+            self.assertEqual(plan(payload), ("local", "instruct"))
+
+    def test_local_only_blocks_tools_and_explicit_cloud_models(self):
+        with patch.dict("os.environ", {"MOKA_LOCAL_ONLY": "true"}):
+            self.assertEqual(
+                plan({"model": "moka", "messages": [], "tools": [{"name": "x"}]})[0],
+                "blocked",
+            )
+            self.assertEqual(
+                plan({"model": "9router/eco", "messages": []})[0],
+                "blocked",
+            )
+
+    def test_normal_mode_preserves_existing_cloud_routes(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(
+                plan({"model": "moka", "messages": [], "tools": [{"name": "x"}]}),
+                ("cloud", "eco"),
+            )
+
+    def test_local_failure_does_not_fallback_to_cloud(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.handle_request, daemon=True)
+        with tempfile.TemporaryDirectory() as tempdir:
+            with (
+                patch.dict("os.environ", {"MOKA_LOCAL_ONLY": "1"}),
+                patch("moka.router.ROUTER_LOG", Path(tempdir) / "router.log"),
+                patch.object(Handler, "_forward", side_effect=OSError("local down")) as forward,
+            ):
+                thread.start()
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
+                    data=b'{"model":"moka","messages":[{"role":"user","content":"hello"}]}',
+                    headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    urllib.request.urlopen(request, timeout=3)
+                self.assertEqual(error.exception.code, 503)
+                self.assertEqual(forward.call_count, 1)
+                error.exception.close()
+        thread.join(timeout=3)
+        server.server_close()
 
 
 if __name__ == "__main__":

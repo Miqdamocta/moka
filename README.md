@@ -54,10 +54,13 @@ moka "Ringkas teks ini" --stream
 moka --chat -m coder
 moka --status
 moka --stop
+moka --ensure --local-only
+moka --ensure --allow-cloud
 ```
 
 Opsi: `-m/--model`, `-n/--max-tokens`, `-t/--temperature`, `-s/--system`,
-`--stream`, `--chat`, `--stop`, `--status`, `--ensure`, `--serve`, `--router`.
+`--stream`, `--chat`, `--stop`, `--status`, `--ensure`, `--serve`, `--router`,
+`--local-only`.
 
 `qwen` tetap tersedia sebagai shim dan menjalankan perintah yang sama.
 
@@ -84,12 +87,13 @@ didukung.
 ## Cara kerja
 
 - Server dijalankan malas (lazy) saat panggilan pertama, lalu dipakai ulang.
-- Jika model yang diminta berbeda, server di-restart otomatis.
+- Instruct dan coder memakai server/port terpisah, sehingga keduanya dapat
+  tetap hidup saat permintaan berganti model.
 - PID di `/tmp/moka_<port>.pid`, log di `/tmp/moka_<port>.log`.
   PID lama `qwenlib_<port>.pid` masih dibaca dan dimatikan oleh `moka --stop`.
-- **Coder bersifat lazy**: `moka --ensure` hanya menyalakan instruct + router.
-  Router menyalakan coder saat request kode pertama (~14 detik), lalu tetap
-  hidup. Set `MOKA_ENSURE_CODER=1` untuk memuat keduanya sejak awal.
+- **Coder bersifat lazy**: `moka --ensure` menyalakan instruct, router, dan
+  gateway 9router; coder dimulai router saat permintaan kode pertama (~14
+  detik). Set `MOKA_ENSURE_CODER=1` agar `--ensure` juga menyalakan coder.
 - Histori `Chat` dipangkas otomatis agar muat dalam `MOKA_CTX`.
 
 ## Catatan performa
@@ -146,13 +150,16 @@ Tool calling dimatikan (`"tools": false`) karena model 0.5B tidak andal.
 | Permintaan | Rute |
 |---|---|
 | `moka` / `econome` / `auto`, prompt kecil | lokal: instruct (teks) / coder (kode) — deterministik, tanpa round-robin |
-| `moka`, prompt > `MOKA_ECONOME_LOCAL_TOKENS` | 9router `eco` |
+| `moka`, prompt > `MOKA_ECONOME_LOCAL_TOKENS` | 9router `eco` (kecuali local-only) |
 | `moka` dengan `tools` | 9router `eco` |
 | `moka-instruct` / `moka-coder` / `instruct` / `coder` | lokal, paksa |
 | `qwen-instruct` / `qwen-coder` (lama) | lokal, paksa |
 | `9router/<id>` | 9router, prefiks dibuang |
 | id cloud lain (mis. `gemini/gemini-3.1-flash-lite`) | 9router apa adanya |
 | lokal gagal saat `moka` | cloud `eco`, `X-Moka-Fallback: 1` |
+
+Dalam local-only, route cloud dan fallback cloud dinonaktifkan. Permintaan
+dengan tools atau model cloud eksplisit dikembalikan sebagai HTTP 403.
 
 Header respons: `X-Moka-Route`, `X-Moka-Model` (dan versi `X-Qwen-*` untuk
 kompatibilitas).
@@ -163,9 +170,17 @@ curl http://127.0.0.1:8090/v1/chat/completions \
   -d '{"model":"moka","messages":[{"role":"user","content":"halo"}],"max_tokens":16}'
 ```
 
-`moka --ensure` menyalakan instruct, coder, router, dan gateway 9router
-(`--host 127.0.0.1`) bila belum hidup. `moka --stop` mematikan model lokal +
-router; 9router dibiarkan hidup karena dipakai provider OpenCode `9router`.
+`moka --ensure` menyalakan instruct, router, dan gateway 9router
+(`--host 127.0.0.1`) bila belum hidup; coder tetap lazy kecuali
+`MOKA_ENSURE_CODER=1`. Tambahkan `--local-only` (atau set
+`MOKA_LOCAL_ONLY=1`) untuk melarang router mengirim permintaan ke cloud.
+Kedua flag `--local-only`/`--allow-cloud` pada `--ensure` me-restart router
+saja agar kebijakan baru langsung berlaku; gunakan `--allow-cloud` untuk
+mengembalikan routing cloud normal.
+Dalam mode ini prompt besar tetap diarahkan lokal, permintaan tools/cloud
+ditolak dengan jelas, dan kegagalan lokal tidak fallback ke cloud.
+`moka --stop` mematikan model lokal + router; 9router dibiarkan hidup karena
+dipakai provider OpenCode `9router`.
 
 Aturan lokal sengaja deterministik: teks selalu ke instruct, kode selalu ke
 coder, jadi coder baru menyala saat benar-benar ada kode.
