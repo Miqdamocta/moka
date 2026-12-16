@@ -31,8 +31,8 @@ def _env(suffix: str, default=None):
 
 
 MODELS = {
-    "instruct": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-    "coder": "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
+    "instruct": "qwen2.5-0.5b-instruct-abliterated-q4_k_m.gguf",
+    "coder": "qwen2.5-coder-0.5b-instruct-abliterated-q4_k_m.gguf",
 }
 ALIASES = {"instruct": "moka-instruct", "coder": "moka-coder"}
 LEGACY_ALIASES = {
@@ -174,15 +174,15 @@ class Server:
     def _kill_recorded(self) -> None:
         pid = self._recorded_pid()
         if pid:
-            try:
-                os.kill(pid, signal.SIGTERM)
-                for _ in range(20):
-                    time.sleep(0.25)
-                    os.kill(pid, 0)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                pass
+            _kill_pids([pid])
+            for _ in range(20):
+                if not _alive(pid):
+                    break
+                time.sleep(0.25)
+            _kill_pids([pid] if _alive(pid) else [], signal.SIGKILL)
+        # The pidfile only remembers the last spawn; leaked instances from
+        # earlier crashes stay hidden. Clear everything else on this port.
+        _reap_port(self.port)
         self.pid_path.unlink(missing_ok=True)
 
     def spawn(self) -> bool:
@@ -217,6 +217,9 @@ class Server:
                 )
         if not self.path.is_file():
             raise MokaError(f"model not found: {self.path}")
+        # Nothing healthy is serving this port, so any llama-server still
+        # listed here is a leaked duplicate. Reap it before spawning.
+        _reap_port(self.port)
         cmd = [
             "llama-server", "-m", str(self.path),
             "-a", self.alias,
@@ -241,6 +244,12 @@ class Server:
         deadline = time.time() + _START_TIMEOUT
         while time.time() < deadline:
             if self._healthy():
+                # A duplicate that grabbed the port just before us must go.
+                # Only trust self.proc if it is still running: if our child
+                # lost the bind race and exited, the live server is someone
+                # else's and must not be reaped.
+                if self.proc is not None and self.proc.poll() is None:
+                    _reap_port(self.port, keep=self.proc.pid)
                 return
             if self.proc.poll() is not None:
                 break
@@ -342,10 +351,24 @@ class Server:
 
 
 # -- Qwen chat formatting -------------------------------------------
-def _format(messages: list[dict]) -> str:
+def _format(messages: list[dict], history: list[dict] | None = None) -> str:
     out = []
     for m in messages:
-        out.append(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>")
+        content = m["content"]
+        if m.get("role") == "user" and history:
+            turns = []
+            for item in history:
+                role = item.get("role")
+                prior = str(item.get("content") or "")
+                if role in {"user", "assistant"} and prior:
+                    speaker = "Mama" if role == "user" else "Moka"
+                    turns.append(f"{speaker}: {prior}")
+            if turns:
+                content = (
+                    "Konteks chat:\n" + "\n".join(turns)
+                    + "\nPesan Mama sekarang: " + content
+                )
+        out.append(f"<|im_start|>{m['role']}\n{content}<|im_end|>")
     out.append("<|im_start|>assistant\n")
     return "\n".join(out)
 
@@ -389,18 +412,28 @@ def _memory_context(query: str) -> str:
 # -- API publik -----------------------------------------------------
 def ask(prompt: str, model: str = "instruct", max_tokens: int = 160,
         temperature: float = 0.2, system: str | None = None,
-        stream: bool = False) -> str:
+        stream: bool = False, use_memories: bool = True,
+        history: list[dict[str, str]] | None = None) -> str:
     """Ask once, without keeping history."""
     srv = Server.shared(model)
     srv.start()
-    memory_context = _memory_context(prompt)
+    memory_context = _memory_context(prompt) if use_memories else ""
     messages = []
-    if system:
-        messages.append({"role": "system", "content": system})
-    messages.append({"role": "user", "content": (
-        f"{memory_context}\n\n{prompt}" if memory_context else prompt
-    )})
-    text = _format(messages)
+    system_parts = [part for part in (system, memory_context) if part]
+    if system_parts:
+        messages.append({"role": "system", "content": "\n\n".join(system_parts)})
+    for item in (history or [])[-8:]:
+        role = item.get("role")
+        content = str(item.get("content") or "").strip()
+        if role in {"user", "assistant"} and content:
+            messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": prompt})
+    prior_history = messages[1:-1] if len(messages) > 2 else []
+    prior_history = [
+        {"role": item["role"], "content": item["content"][:96]}
+        for item in prior_history[-1:]
+    ]
+    text = _format(messages, history=prior_history)
     if stream:
         parts = []
         for piece in srv.stream(text, max_tokens, temperature):
@@ -611,16 +644,14 @@ def _router_pids() -> list[int]:
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue
-        try:
-            exe = Path(os.readlink(entry / "exe")).name
-            if not exe.startswith("python"):
-                continue
-            argv = (entry / "cmdline").read_bytes().split(b"\0")
-        except OSError:
+        args = _argv(entry.name)
+        if len(args) < 2 or "--router" not in args:
             continue
-        args = [a.decode(errors="replace") for a in argv if a]
-        if ("moka" in args or "qwenlib" in args) and "--router" in args:
-            found.append(int(entry.name))
+        if not Path(args[0]).name.startswith("python"):
+            continue
+        if "moka" not in args and "qwenlib" not in args:
+            continue
+        found.append(int(entry.name))
     return found
 
 
@@ -643,31 +674,105 @@ def _kill_router() -> bool:
     return bool(pids)
 
 
-def _orphans() -> list[int]:
-    """Live llama-server PIDs (matched by the real executable)."""
+def _argv(pid: int | str, proc_root: Path = Path("/proc")) -> list[str]:
+    """Command line of a live process, or [] if it cannot be read."""
+    try:
+        raw = (proc_root / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return []
+    return [arg.decode(errors="replace") for arg in raw.split(b"\0") if arg]
+
+
+def _is_llama_argv(args: list[str]) -> bool:
+    """True when argv[0] (or argv[1] after taskset) is the llama-server binary.
+
+    Matching the executable name from ``/proc/<pid>/exe`` breaks inside
+    PRoot/Termux: the link often resolves to the host loader instead of
+    ``llama-server``, so duplicate servers were never reaped. Reading the
+    command line is portable.
+    """
+    if not args:
+        return False
+    if Path(args[0]).name == "llama-server":
+        return True
+    if Path(args[0]).name != "taskset":
+        return False
+    # taskset keeps its own options before the command: taskset -c 6,7 CMD.
+    return any(Path(arg).name == "llama-server" for arg in args[1:6])
+
+
+def _port_from_argv(args: list[str]) -> int | None:
+    for index, arg in enumerate(args):
+        if arg in {"--port", "-p"} and index + 1 < len(args):
+            try:
+                return int(args[index + 1])
+            except ValueError:
+                return None
+        if arg.startswith("--port="):
+            try:
+                return int(arg.partition("=")[2])
+            except ValueError:
+                return None
+    return None
+
+
+def _llama_pids(port: int | None = None,
+                proc_root: Path = Path("/proc")) -> list[int]:
+    """Live llama-server PIDs, optionally only those bound to ``port``."""
     found: list[int] = []
-    for entry in Path("/proc").iterdir():
+    for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
-        try:
-            exe = Path(os.readlink(entry / "exe")).name
-        except OSError:
+        args = _argv(entry.name, proc_root)
+        if not _is_llama_argv(args):
             continue
-        if exe == "llama-server":
-            found.append(int(entry.name))
+        if port is not None and _port_from_argv(args) != port:
+            continue
+        found.append(int(entry.name))
     return found
 
 
-def _kill_orphans(sig: int = signal.SIGTERM) -> bool:
-    """Kill llama-server processes missing from pidfiles (e.g. failed binds)."""
+def _kill_pids(pids: list[int], sig: int = signal.SIGTERM) -> bool:
+    """Signal the given PIDs, skipping our own process. True if any was hit."""
     killed = False
-    for pid in _orphans():
+    me = os.getpid()
+    for pid in pids:
+        if pid == me:
+            continue
         try:
             os.kill(pid, sig)
             killed = True
         except (ProcessLookupError, PermissionError):
             pass
     return killed
+
+
+def _reap_port(port: int, keep: int | None = None) -> bool:
+    """Kill llama-server instances on ``port`` except ``keep``.
+
+    Older moka versions leaked a server every time a crashed instance was
+    replaced, which filled swap and made the whole device crawl.
+    """
+    pids = [pid for pid in _llama_pids(port) if pid != keep]
+    if not pids:
+        return False
+    _kill_pids(pids)
+    for _ in range(20):
+        if not any(_alive(pid) for pid in pids):
+            return True
+        time.sleep(0.25)
+    _kill_pids([pid for pid in pids if _alive(pid)], signal.SIGKILL)
+    return True
+
+
+def _orphans() -> list[int]:
+    """Live llama-server PIDs (matched by command line, not /proc exe)."""
+    return _llama_pids()
+
+
+def _kill_orphans(sig: int = signal.SIGTERM) -> bool:
+    """Kill every llama-server process, including leaked duplicates."""
+    return _kill_pids(_orphans(), sig)
 
 
 class Chat:

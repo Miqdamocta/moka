@@ -10,7 +10,10 @@ from pathlib import Path
 from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 
-from moka.client import PORTS, Server, _memory_context
+from moka.client import (
+    PORTS, Server, _llama_pids, _memory_context, _port_from_argv,
+)
+from moka import client as client_module
 from moka import rag
 from moka.router import Handler, _compact_tool_messages, plan
 
@@ -56,6 +59,74 @@ class ServerSharingTests(unittest.TestCase):
         stop.assert_not_called()
         self.assertIn("instruct", Server._instances)
         self.assertIs(Server._instances["instruct"], instruct)
+
+
+class AskHistoryFormattingTests(unittest.TestCase):
+    def test_history_is_included_in_single_user_turn(self):
+        from moka.client import _format
+
+        prompt = _format(
+            [
+                {"role": "system", "content": "Persona"},
+                {"role": "user", "content": "Apa kabar?"},
+            ],
+            history=[
+                {"role": "user", "content": "Aku baru pulang kerja."},
+                {"role": "assistant", "content": "Capek ya, Ma?"},
+            ],
+        )
+        self.assertIn("Konteks chat", prompt)
+        self.assertIn("Mama: Aku baru pulang kerja.", prompt)
+        self.assertIn("Moka: Capek ya, Ma?", prompt)
+        self.assertEqual(prompt.count("<|im_start|>user"), 1)
+
+
+class OrphanDetectionTests(unittest.TestCase):
+    """llama-server leaks are found via /proc/<pid>/cmdline, not /proc/exe."""
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.proc = Path(self.tempdir.name)
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def _add(self, pid, args):
+        entry = self.proc / str(pid)
+        entry.mkdir()
+        (entry / "cmdline").write_bytes(
+            b"\0".join(arg.encode() for arg in args) + b"\0"
+        )
+
+    def test_direct_and_taskset_wrapped_servers_are_detected(self):
+        self._add(10, ["/usr/bin/llama-server", "-m", "x.gguf", "--port", "8081"])
+        self._add(11, [
+            "taskset", "-c", "6,7",
+            "/data/data/com.termux/files/usr/bin/llama-server", "--port", "8082",
+        ])
+        # A shell whose *script text* mentions the binary is not a server.
+        self._add(12, ["bash", "-c", "llama-server --port 8081"])
+        self._add(13, ["python3", "-m", "moka.mcp"])
+
+        self.assertEqual(sorted(_llama_pids(proc_root=self.proc)), [10, 11])
+        self.assertEqual(_llama_pids(8081, proc_root=self.proc), [10])
+        self.assertEqual(_llama_pids(8082, proc_root=self.proc), [11])
+        self.assertEqual(_llama_pids(9999, proc_root=self.proc), [])
+
+    def test_port_parsing_accepts_space_and_equals_forms(self):
+        self.assertEqual(_port_from_argv(["llama-server", "--port", "9000"]), 9000)
+        self.assertEqual(_port_from_argv(["llama-server", "--port=9001"]), 9001)
+        self.assertIsNone(_port_from_argv(["llama-server"]))
+
+    def test_reap_keeps_the_pid_it_was_told_to_keep(self):
+        with (
+            patch.object(client_module, "_llama_pids", return_value=[20, 21]),
+            patch.object(client_module, "_alive", return_value=False),
+            patch.object(client_module, "_kill_pids") as kill,
+        ):
+            client_module._reap_port(8081, keep=20)
+
+        kill.assert_called_once_with([21])
 
 
 class PersistentMemoryTests(unittest.TestCase):
