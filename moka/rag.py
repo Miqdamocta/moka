@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from .client import MokaError, _env
+from .client import MokaError, _env, _reap_port
 
 HOME = Path.home()
 DB_PATH = Path(_env("RAG_DB") or HOME / ".local/share/moka/knowledge.sqlite3").expanduser()
@@ -84,6 +84,9 @@ def _port_open(port: int) -> bool:
 def _start_embedder() -> None:
     if _port_open(EMBED_PORT):
         return
+    # No listener: anything still named llama-server on this port crashed
+    # without exiting and would otherwise linger forever holding memory.
+    _reap_port(EMBED_PORT)
     if not EMBED_MODEL.is_file():
         raise MokaError(
             f"embedding model missing: {EMBED_MODEL}; set MOKA_EMBED_MODEL"
