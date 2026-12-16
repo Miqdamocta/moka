@@ -97,6 +97,30 @@ prints generated text as it arrives. Sampling defaults are `top_p=0.9` and
 - Chat history is trimmed to fit the configured context.
 - Runtime PID and log files are stored under the system temporary directory.
 
+## Orchestrator and shared entrypoint
+
+`moka/orchestrator.py` classifies each message as chat, identity, or fact and
+prepares a narrow context for the small model, so routing and answer checks
+live in code rather than in the model.
+
+- MCP (`moka_ask`) and the router share the same module.
+- Everyday chat is handled in the orchestrator: only relevant saved lessons are
+  injected as style guidance, replies are trimmed, and service phrases such as
+  "ada yang bisa saya bantu" are dropped.
+- Identity questions get a deterministic answer instead of a guess from the
+  small model.
+- Fact questions are handed to the existing MCP research path once, without
+  looping back into the orchestrator.
+
+The router exposes `POST /orchestrate` on port `8090`:
+
+```json
+{"prompt": "Aku capek banget hari ini, hiks", "history": []}
+```
+
+The response is `{"kind": "chat"|"identity"|"fact", "text": "..."}`. Bots can
+use this endpoint so chat and research behave the same as in MCP.
+
 ## Router and cloud behavior
 
 `moka --router` starts an OpenAI-compatible router, normally on port `8090`.
@@ -126,6 +150,10 @@ Local-only mode rejects explicit cloud models, disables cloud fallback, and
 keeps large prompts local. The router binds to loopback by default; do not
 expose it to an untrusted network. Responses include `X-Moka-Route` and
 `X-Moka-Model` headers (with legacy `X-Qwen-*` equivalents).
+
+Besides the OpenAI-compatible endpoints, the router serves
+`POST /orchestrate` (see above); the OpenAI endpoints keep their
+existing model/tool routing.
 
 The local router only exposes the read/status tools `moka_status`,
 `moka_search`, `moka_knowledge_status`, and `moka_memories`. It does not pass
@@ -205,6 +233,7 @@ Available tools:
 | `moka_remember`, `moka_memories`, `moka_forget_memory` | Manage explicit personal memories |
 | `moka_save_research` | Save approved research with its source URL |
 | `moka_research`, `moka_research_bundle` | Combine local references with supplied browser evidence |
+| `moka_webfetch` | Fetch a public page (redirect-safe) and save it to local RAG |
 | `moka_review_cloud` | Send a draft and evidence for cloud review |
 
 The MCP server calls `moka.ensure()` on startup by default. Set

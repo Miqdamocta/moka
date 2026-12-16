@@ -1,0 +1,83 @@
+import unittest
+from unittest.mock import patch
+
+from moka import orchestrator
+
+
+class ClassificationTests(unittest.TestCase):
+    def test_personal_questions_stay_in_chat(self):
+        self.assertEqual(orchestrator.classify("Kamu suka kopi?"), orchestrator.CHAT)
+        self.assertEqual(orchestrator.classify("Aku capek banget hari ini"), orchestrator.CHAT)
+        self.assertEqual(orchestrator.classify("Halo Moka"), orchestrator.CHAT)
+        self.assertEqual(orchestrator.classify("Makasih ya"), orchestrator.CHAT)
+        self.assertEqual(orchestrator.classify("Apa kabar?"), orchestrator.CHAT)
+        self.assertEqual(orchestrator.classify("Kamu suka model Moka?"), orchestrator.CHAT)
+        self.assertEqual(orchestrator.classify("Kamu suka model Moka?"), orchestrator.CHAT)
+        self.assertEqual(orchestrator.classify("Kamu suka Moka?"), orchestrator.CHAT)
+
+    def test_factual_questions_use_fact_path(self):
+        self.assertEqual(orchestrator.classify("Berapa tinggi Monas?"), orchestrator.FACT)
+        self.assertEqual(orchestrator.classify("Siapa presiden Indonesia sekarang?"), orchestrator.FACT)
+        self.assertEqual(orchestrator.classify("Apa itu yuri?"), orchestrator.FACT)
+        self.assertEqual(orchestrator.classify("Apa arti kata 'senang'?"), orchestrator.FACT)
+
+    def test_shared_entrypoint_routes_fact_to_research_stage(self):
+        with patch("moka.orchestrator.research_answer", return_value="Sumber menyebut jawabannya."):
+            kind, text = orchestrator.respond("Berapa tinggi Monas?")
+        self.assertEqual(kind, orchestrator.FACT)
+        self.assertEqual(text, "Sumber menyebut jawabannya.")
+
+    def test_identity_is_separate(self):
+        self.assertEqual(orchestrator.classify("Kamu siapa?"), orchestrator.IDENTITY)
+
+
+class ReplyFormattingTests(unittest.TestCase):
+    def test_removes_service_sentence_without_truncating_other_content(self):
+        reply = (
+            "Aku suka kopi. Aromanya menenangkan. "
+            "Apakah ada yang bisa saya bantu hari ini?"
+        )
+        self.assertEqual(
+            orchestrator._coherent_trim(reply, "kopi", 4),
+            "Aku suka kopi. Aromanya menenangkan.",
+        )
+
+    def test_does_not_discard_long_but_relevant_sentence(self):
+        reply = "Yuri adalah genre fiksi tentang hubungan romantis antar perempuan. " * 2
+        result = orchestrator._coherent_trim(reply, "Apa itu yuri?", 4)
+        self.assertIn("Yuri adalah genre", result)
+        self.assertLessEqual(len(result), len(reply))
+
+    def test_identity_answer_is_deterministic(self):
+        self.assertIn("asisten AI", orchestrator.identity("Kamu siapa?"))
+
+    def test_chat_uses_history(self):
+        with patch("moka.client.ask", return_value=(
+            "Kedengarannya harimu melelahkan, Ma. Bagian mana yang paling bikin capek?"
+        )) as ask:
+            reply = orchestrator.chat(
+                "Aku capek banget hari ini, hiks",
+                history=[
+                    {"role": "user", "content": "Aku kerja dari pagi."},
+                    {"role": "assistant", "content": "Semangat, Ma."},
+                ],
+            )
+        self.assertIn("melelahkan", reply)
+        self.assertEqual(ask.call_count, 1)
+        self.assertTrue(ask.call_args.args[0])
+
+    def test_chat_falls_back_to_relevant_response_not_failure_text(self):
+        with patch("moka.client.ask", return_value="Ma, saya capek banget juga. (Beralih ke bahasa Indonesia)"):
+            reply = orchestrator.chat("Aku capek banget sama keadaan ini, hiks")
+        self.assertIn("melelahkan", reply)
+        self.assertNotIn("bantu", reply.lower())
+
+    def test_failed_chat_returns_empty_response_for_shared_entrypoint(self):
+        with patch("moka.orchestrator.chat", return_value=""):
+            kind, text = orchestrator.respond("Apa kabar?")
+        self.assertEqual(kind, orchestrator.CHAT)
+        self.assertTrue(text)
+
+
+if __name__ == "__main__":
+    unittest.main()

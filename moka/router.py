@@ -488,7 +488,36 @@ class Handler(BaseHTTPRequestHandler):
             resp.close()
             self.close_connection = True
 
+    def _orchestrate(self) -> None:
+        """Pintu obrolan bersama untuk bot Discord dan klien lain."""
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, json.JSONDecodeError):
+            self._json(400, {"error": {"message": "body is not valid JSON"}})
+            return
+        prompt = str(payload.get("prompt") or "").strip()
+        if not prompt:
+            self._json(400, {"error": {"message": "prompt is required"}})
+            return
+        history = payload.get("history")
+        if not isinstance(history, list):
+            history = []
+        model = "instruct"
+        try:
+            from .orchestrator import respond
+
+            kind, text = respond(
+                prompt, history=history[-4:], model=model, max_tokens=640
+            )
+            self._json(200, {"kind": kind, "text": text})
+        except Exception as exc:  # noqa: BLE001 - router harus tetap hidup
+            self._json(503, {"error": {"message": f"orchestrator failed: {exc}"}})
+
     def do_POST(self) -> None:  # noqa: N802
+        if self.path.rstrip("/") == "/orchestrate":
+            self._orchestrate()
+            return
         if self.path.rstrip("/") not in (
             "/v1/chat/completions", "/chat/completions",
             "/v1/completions", "/completions",
