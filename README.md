@@ -1,13 +1,18 @@
 # Moka
 
-Moka is a local client and router for Qwen 2.5 0.5B Instruct and Coder models,
-served by [`llama-server`](https://github.com/ggml-org/llama.cpp). Its Python
-client, router, and MCP server use only the Python standard library. Model
-inference and embeddings still require `llama-server` and local GGUF model
-files.
+Moka is a local AI agent for constrained devices (developed on Termux/proot):
+a chat persona plus an orchestrator, local RAG/memory, a narrow tool surface
+(MCP + terminal/webfetch on the host), and a mixed-model router. Local models
+are Qwen 2.5 0.5B Instruct and Coder abliterated Q4_K_M GGUFs served by
+[`llama-server`](https://github.com/ggml-org/llama.cpp), with optional fallback
+to a 9router cloud gateway. Its Python runtime uses only the standard library.
 
 The project is optimized for a resource-constrained Termux device, but can be
 used anywhere `llama-server` runs.
+
+- **Code repo:** `moka-agent`
+- **Configuration/deployment repo:** `moka-ops`
+- **Architecture notes:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 
 ## Quick start
 
@@ -18,9 +23,12 @@ used anywhere `llama-server` runs.
 - The model files below in `~/models` (or set `MOKA_MODEL_DIR`)
 
 ```text
-qwen2.5-0.5b-instruct-q4_k_m.gguf
-qwen2.5-coder-0.5b-instruct-q4_k_m.gguf
+qwen2.5-0.5b-instruct-abliterated-q4_k_m.gguf
+qwen2.5-coder-0.5b-instruct-abliterated-q4_k_m.gguf
 ```
+
+These are community abliterated fine-tunes of Qwen 2.5 0.5B (same size and
+Q4_K_M quantization). The original instruct GGUFs are not used by default.
 
 The Coder model is optional until you use it. RAG and semantic memory also
 need `multilingual-e5-small-q8_0.gguf`; see [RAG and memory](#rag-and-memory).
@@ -96,6 +104,12 @@ prints generated text as it arrives. Sampling defaults are `top_p=0.9` and
   set `MOKA_ENSURE_CODER=1` to start Coder too.
 - Chat history is trimmed to fit the configured context.
 - Runtime PID and log files are stored under the system temporary directory.
+
+The code is organized as flat modules with clear responsibilities
+(`client`, `orchestrator`, `rag`, `webresearch`, `mcp`, `router`) so they can
+be grouped into packages later without changing repository boundaries. See
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the module map and request
+flow.
 
 ## Orchestrator and shared entrypoint
 

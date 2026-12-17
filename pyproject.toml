@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "moka"
 version = "0.2.0"
-description = "Local client for Qwen 2.5 0.5B via llama-server (this device)"
+description = "Local AI agent: mixed 0.5B models, orchestrator, RAG, and tools (Termux-friendly)"
 requires-python = ">=3.10"
 readme = "README.md"
 
