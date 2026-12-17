@@ -660,7 +660,7 @@ def tool_status(_args: dict) -> dict:
         f"{name:9} :{port}  {'up' if _port_open(port) else 'down'}"
         for port, name in names.items()
     ]
-    lines.append(f"{'cloud':9} :20128 {'up' if _port_open(20128) else 'down'}")
+    lines.append(f"{'cloud':9} :20128 {'up' if _port_open(20128) else 'down'} (opsional)")
     return _text("\n".join(lines))
 
 

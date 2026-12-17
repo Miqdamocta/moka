@@ -23,7 +23,10 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .client import ALIASES, LEGACY_ALIASES, PORTS, _env, _port_open, ensure_model
+from .client import (
+    ALIASES, LEGACY_ALIASES, PORTS, _env, _port_open, cloud_enabled,
+    ensure_model,
+)
 
 ROUTER_PORT = int(_env("ROUTER_PORT", "8090"))
 ROUTER_LOG = Path(_env("ROUTER_LOG", str(Path.home() / ".moka-server" / "router.log")))
@@ -149,9 +152,10 @@ def _local_model(prompt: str) -> str:
 
 
 def _local_only() -> bool:
-    return os.environ.get("MOKA_LOCAL_ONLY", "").strip().lower() in {
-        "1", "true", "yes", "on",
-    }
+    local_flag = os.environ.get("MOKA_LOCAL_ONLY", os.environ.get("QWEN_LOCAL_ONLY", ""))
+    if local_flag.strip().lower() in {"1", "true", "yes", "on"}:
+        return True
+    return not cloud_enabled()
 
 
 def _write_route_log(payload: dict, kind: str, model: str, path: str) -> None:
@@ -589,8 +593,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def run(port: int = ROUTER_PORT) -> None:
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"moka-router on http://127.0.0.1:{port}/v1  "
-          f"(moka = local + cloud {CLOUD_URL})", flush=True)
+    mode = "local-only (cloud optional, off)" if _local_only() else f"local + cloud {CLOUD_URL}"
+    print(f"moka-router on http://127.0.0.1:{port}/v1  (moka = {mode})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

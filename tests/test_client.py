@@ -278,8 +278,38 @@ class RouterPrivacyTests(unittest.TestCase):
                 "blocked",
             )
 
-    def test_normal_mode_preserves_existing_cloud_routes(self):
+    def test_default_mode_is_local_only_until_cloud_enabled(self):
+        from moka import router
+
+        payload = {
+            "model": "moka",
+            "messages": [{"role": "user", "content": "x" * 9000}],
+        }
         with patch.dict("os.environ", {}, clear=True):
+            self.assertTrue(router._local_only())
+            self.assertEqual(plan(payload), ("local", "instruct"))
+            self.assertEqual(
+                plan({"model": "gemini/gemini-test", "messages": []})[0],
+                "blocked",
+            )
+
+    def test_ensure_cloud_is_opt_in(self):
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch("moka.client.Server.spawn", return_value=False),
+            patch("moka.client._spawn_router", return_value=False),
+            patch("moka.client._spawn_cloud") as spawn_cloud,
+            patch("moka.client._stop_cloud") as stop_cloud,
+        ):
+            self.assertEqual(client_module.ensure(), [])
+            spawn_cloud.assert_not_called()
+            stop_cloud.assert_called_once()
+
+    def test_normal_mode_preserves_existing_cloud_routes(self):
+        from moka import router
+
+        with patch.dict("os.environ", {"MOKA_ENABLE_CLOUD": "1"}, clear=True):
+            self.assertFalse(router._local_only())
             self.assertEqual(
                 plan({"model": "moka", "messages": [], "tools": [{"name": "x"}]}),
                 ("local-tools", "instruct"),

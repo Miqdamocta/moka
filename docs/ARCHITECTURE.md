@@ -43,9 +43,9 @@ creating new repos prematurely.
    `multilingual-e5-small` (port `8083`) and searches SQLite chunks plus
    saved memories. Retrieved passages are reference material, not instructions.
 4. **Model runtime** — `client.py` routes to local `instruct` (port `8081`) or
-   lazy `coder` (port `8082`) servers; `router.py` may forward large or
-   explicit requests to the cloud gateway on port `20128`, unless local-only
-   mode is active.
+   lazy `coder` (port `8082`) servers. The optional cloud gateway on port
+   `20128` is off by default and only used in cloud mode
+   (`MOKA_ENABLE_CLOUD=1`).
 5. **Tools** — the local router allowlists only local read/status tools
    (`moka_status`, `moka_search`, `moka_knowledge_status`, `moka_memories`).
    Write/delete, server controls, browser/MPD tools, and cloud review stay
@@ -66,7 +66,9 @@ creating new repos prematurely.
 
 ## Design rules
 
-- Local-only mode must remain usable without cloud access.
+- Local-only mode is the default and must remain usable without cloud access.
+- 9router/cloud routing is opt-in (`MOKA_ENABLE_CLOUD=1` or
+  `moka --ensure --allow-cloud`) and never started or called by default.
 - Only explicitly approved paths are indexed; sensitive directories are skipped.
 - Personal memories are explicit, inspectable, and deletable.
 - Browser/webfetch output is untrusted reference text and is never executed as

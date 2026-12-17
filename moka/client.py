@@ -30,6 +30,18 @@ def _env(suffix: str, default=None):
     return default
 
 
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+
+
+def _flag(suffix: str, default: str = "0") -> bool:
+    return str(_env(suffix, default)).strip().lower() in _TRUE_VALUES
+
+
+def cloud_enabled() -> bool:
+    """Opt-in cloud gateway flag; offline/local mode is the default."""
+    return _flag("ENABLE_CLOUD")
+
+
 MODELS = {
     "instruct": "qwen2.5-0.5b-instruct-abliterated-q4_k_m.gguf",
     "coder": "qwen2.5-coder-0.5b-instruct-abliterated-q4_k_m.gguf",
@@ -534,6 +546,34 @@ def _spawn_cloud() -> bool:
         return True
 
 
+def _stop_cloud() -> bool:
+    """Stop a 9router process previously recorded by moka, if still ours."""
+    stopped = False
+    for directory in (TMPDIR, Path("/tmp"), Path("/data/data/com.termux/files/usr/tmp")):
+        pid_path = directory / f"moka_{CLOUD_PORT}.pid"
+        if not pid_path.is_file():
+            continue
+        try:
+            pid = int(pid_path.read_text().strip())
+        except (OSError, ValueError):
+            pid = 0
+        if pid and any("9router" in arg for arg in _argv(pid)):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                for _ in range(20):
+                    if not _alive(pid):
+                        break
+                    time.sleep(0.25)
+                if _alive(pid):
+                    os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            stopped = True
+        pid_path.unlink(missing_ok=True)
+        Path(str(pid_path).replace(".pid", ".model")).unlink(missing_ok=True)
+    return stopped
+
+
 def ensure_model(model: str, ctx: int = 8192, wait: float = 90) -> bool:
     """Start one model server if it is not up, then wait until healthy.
 
@@ -574,8 +614,13 @@ def ensure(ctx: int = 8192) -> list[str]:
             started.append(model)
     if _spawn_router():
         started.append("router")
-    if _spawn_cloud():
-        started.append("9router")
+    # Cloud/9router is optional and off by default. Enable with
+    # MOKA_ENABLE_CLOUD=1 or `moka --ensure --allow-cloud`.
+    if cloud_enabled() and not _flag("LOCAL_ONLY"):
+        if _spawn_cloud():
+            started.append("9router")
+    else:
+        _stop_cloud()
     return started
 
 

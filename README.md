@@ -53,9 +53,9 @@ If the `moka` command is installed or available through your shell, you can use
 `moka` instead of `python -m moka`. The `qwen` command remains available as a
 legacy shim.
 
-`--local-only` prevents the router from sending requests to a cloud provider.
-Without it, automatic routing may send large prompts to the configured cloud
-gateway. See [Router and cloud behavior](#router-and-cloud-behavior).
+Cloud routing through the 9router gateway is **opt-in and off by default**:
+`moka --ensure` runs the router in local-only mode and does not start 9router.
+See [Router and cloud behavior](#router-and-cloud-behavior).
 
 ## CLI
 
@@ -65,7 +65,7 @@ moka "Summarize this text" --stream
 moka --chat -m instruct
 moka --status
 moka --stop
-moka --ensure --local-only
+moka --ensure
 moka --ensure --allow-cloud
 ```
 
@@ -138,32 +138,35 @@ use this endpoint so chat and research behave the same as in MCP.
 ## Router and cloud behavior
 
 `moka --router` starts an OpenAI-compatible router, normally on port `8090`.
-Automatic model names (`moka`, `econome`, or `auto`) route short requests
-locally and select Instruct or Coder deterministically. Large prompts may be
-sent to the configured 9router `eco` model, and local failures may fall back
-to that model. Explicit cloud model IDs are also forwarded to the cloud
-gateway.
+It is **local-only by default**: 9router is optional, off by default, and is
+not started unless cloud mode is enabled with `MOKA_ENABLE_CLOUD=1` or
+`moka --ensure --allow-cloud`. Automatic model names (`moka`, `econome`, or
+`auto`) route short requests locally and select Instruct or Coder
+deterministically. Only in cloud mode may large prompts be sent to the
+configured 9router `eco` model, may local failures fall back to it, or may
+explicit cloud model IDs be forwarded.
 
 | Request | Route |
 |---|---|
 | `moka`, `econome`, or `auto`, short prompt | Local Instruct or Coder |
-| Automatic request over `MOKA_ECONOME_LOCAL_TOKENS` | Cloud `eco`, unless local-only |
+| Automatic request over `MOKA_ECONOME_LOCAL_TOKENS` | Local (cloud `eco` only in cloud mode) |
 | Automatic request with tools | Allowlisted local read/status tools |
 | `moka-instruct`, `moka-coder`, `instruct`, or `coder` | Local, forced |
-| `9router/<id>` | Cloud model `<id>` |
-| Other model IDs | Forwarded to cloud |
-| Local failure on automatic route | Cloud `eco` fallback, unless local-only |
+| `9router/<id>` | Cloud model `<id>` (cloud mode only) |
+| Other model IDs | Forwarded to cloud (cloud mode only) |
+| Local failure on automatic route | Local error (cloud `eco` fallback only in cloud mode) |
 
-To keep all automatic requests on-device:
+To use the cloud gateway again:
 
 ```bash
-moka --ensure --local-only
+moka --ensure --allow-cloud
 ```
 
-Local-only mode rejects explicit cloud models, disables cloud fallback, and
-keeps large prompts local. The router binds to loopback by default; do not
-expose it to an untrusted network. Responses include `X-Moka-Route` and
-`X-Moka-Model` headers (with legacy `X-Qwen-*` equivalents).
+`--local-only` explicitly forces local-only mode. In local-only mode the
+router rejects explicit cloud models, disables cloud fallback, and keeps large
+prompts local. The router binds to loopback by default; do not expose it to an
+untrusted network. Responses include `X-Moka-Route` and `X-Moka-Model` headers
+(with legacy `X-Qwen-*` equivalents).
 
 Besides the OpenAI-compatible endpoints, the router serves
 `POST /orchestrate` (see above); the OpenAI endpoints keep their
@@ -308,6 +311,8 @@ supported.
 | `MOKA_TOP_P` | `0.9` | Nucleus sampling |
 | `MOKA_ROUTER_PORT` | `8090` | Router port |
 | `MOKA_CLOUD_URL` | `http://127.0.0.1:20128/v1` | Cloud gateway URL |
+| `MOKA_ENABLE_CLOUD` | `0` | Enable cloud routing and 9router auto-start |
+| `MOKA_LOCAL_ONLY` | `0` | Force local-only mode (overrides cloud mode) |
 | `MOKA_ECONOME_LOCAL_TOKENS` | `1800` | Approximate local prompt threshold |
 | `MOKA_NUMPY_SEARCH_THRESHOLD` | `128` | Batch size before optional NumPy scoring |
 | `MOKA_NUMPY_BATCH_SIZE` | `512` | RAG rows read and scored per batch |

@@ -47,9 +47,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--router-port", type=int, default=8090,
                    help="router port (default 8090)")
     p.add_argument("--local-only", action="store_true",
-                   help="disable cloud routing for this command/router")
+                   help="disable cloud routing for this command/router (default)")
     p.add_argument("--allow-cloud", action="store_true",
-                   help="restart the router with normal cloud routing enabled")
+                   help="opt in to cloud routing and start 9router if available")
     p.add_argument("--ctx", type=int, default=8192,
                    help="context size for --serve (default 8192)")
     args = p.parse_args(argv)
@@ -57,8 +57,10 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--local-only and --allow-cloud cannot be used together")
     if args.local_only:
         os.environ["MOKA_LOCAL_ONLY"] = "1"
+        os.environ.pop("MOKA_ENABLE_CLOUD", None)
     elif args.allow_cloud:
         os.environ.pop("MOKA_LOCAL_ONLY", None)
+        os.environ["MOKA_ENABLE_CLOUD"] = "1"
 
     if args.router:
         from .router import run
