@@ -10,6 +10,7 @@ import fcntl
 import http.client
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -466,10 +467,22 @@ def _memory_context(query: str) -> str:
     try:
         from .rag import search_memories
 
-        memories = [
-            item for item in search_memories(query, limit=3)
+        candidates = [
+            item for item in search_memories(query, limit=8)
             if item["score"] >= 0.25
         ]
+        # Dense scores alone are flat for tiny E5 models; lexical overlap
+        # re-ranks so the lesson matching the asked term wins.
+        terms = {word for word in re.findall(r"\w{4,}", str(query).lower())}
+        if terms:
+            candidates.sort(
+                key=lambda item: (
+                    len(terms & set(re.findall(r"\w{4,}", item["text"].lower()))),
+                    item["score"],
+                ),
+                reverse=True,
+            )
+        memories = candidates[:3]
     except (MokaError, OSError, ValueError):
         return ""
     if not memories:
