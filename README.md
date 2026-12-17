@@ -118,9 +118,13 @@ prepares a narrow context for the small model, so routing and answer checks
 live in code rather than in the model.
 
 - MCP (`moka_ask`) and the router share the same module.
-- Everyday chat is handled in the orchestrator: only relevant saved lessons are
-  injected as style guidance, replies are trimmed, and service phrases such as
-  "ada yang bisa saya bantu" are dropped.
+- Everyday chat is handled in the orchestrator: every non-greeting chat
+  attempts a fresh web search/fetch first (`webresearch`), injects relevant
+  results as reference context so the local model summarizes an answer from
+  them, and saves the concise summary plus source back into local RAG. Set
+  `MOKA_CHAT_WEB=0` to turn this chat web lookup off. Only relevant saved
+  lessons are injected as style guidance, and replies are trimmed so service
+  phrases such as "ada yang bisa saya bantu" are dropped.
 - Identity questions get a deterministic answer instead of a guess from the
   small model.
 - Fact questions are handed to the existing MCP research path once, without
@@ -311,6 +315,7 @@ supported.
 | `MOKA_TOP_P` | `0.9` | Nucleus sampling |
 | `MOKA_ROUTER_PORT` | `8090` | Router port |
 | `MOKA_CLOUD_URL` | `http://127.0.0.1:20128/v1` | Cloud gateway URL |
+| `MOKA_CHAT_WEB` | `1` | Search web/fetch on every chat and save relevant summaries |
 | `MOKA_ENABLE_CLOUD` | `0` | Enable cloud routing and 9router auto-start |
 | `MOKA_LOCAL_ONLY` | `0` | Force local-only mode (overrides cloud mode) |
 | `MOKA_ECONOME_LOCAL_TOKENS` | `1800` | Approximate local prompt threshold |

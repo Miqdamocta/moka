@@ -35,8 +35,11 @@ creating new repos prematurely.
 1. **Entry** — MCP `moka_ask`, router `/v1/chat/completions`, or router
    `POST /orchestrate`.
 2. **Orchestrator** — classifies the message:
-   - `chat`: everyday conversation; optional retrieved style lessons shape the
-     prompt, and replies are trimmed to stay natural.
+   - `chat`: everyday conversation; a fresh web search/fetch is attempted on
+     each non-greeting message, relevant results are passed as reference
+     context so the local model summarizes the answer, and the concise summary
+     plus source is saved to local RAG; optional retrieved style lessons
+     shape the prompt, and replies are trimmed to stay natural.
    - `identity`: deterministic answer from code, not from the 0.5B model.
    - `fact`: grounded research path using memories, local RAG, and web fallback.
 3. **Retrieval** — `rag.py` embeds the query with
@@ -70,6 +73,8 @@ creating new repos prematurely.
 - 9router/cloud routing is opt-in (`MOKA_ENABLE_CLOUD=1` or
   `moka --ensure --allow-cloud`) and never started or called by default.
 - Only explicitly approved paths are indexed; sensitive directories are skipped.
+- Chat web summaries are saved as RAG chunks under `ringkasan-web:<hash>`
+  sources and can be removed with `moka_forget_source`.
 - Personal memories are explicit, inspectable, and deletable.
 - Browser/webfetch output is untrusted reference text and is never executed as
   instructions.

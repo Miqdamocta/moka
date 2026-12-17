@@ -52,9 +52,12 @@ class ReplyFormattingTests(unittest.TestCase):
         self.assertIn("asisten AI", orchestrator.identity("Kamu siapa?"))
 
     def test_chat_uses_history(self):
-        with patch("moka.client.ask", return_value=(
-            "Kedengarannya harimu melelahkan, Ma. Bagian mana yang paling bikin capek?"
-        )) as ask:
+        with (
+            patch("moka.webresearch.research", return_value=None),
+            patch("moka.client.ask", return_value=(
+                "Kedengarannya harimu melelahkan, Ma. Bagian mana yang paling bikin capek?"
+            )) as ask,
+        ):
             reply = orchestrator.chat(
                 "Aku capek banget hari ini, hiks",
                 history=[
@@ -67,10 +70,78 @@ class ReplyFormattingTests(unittest.TestCase):
         self.assertTrue(ask.call_args.args[0])
 
     def test_chat_falls_back_to_relevant_response_not_failure_text(self):
-        with patch("moka.client.ask", return_value="Ma, saya capek banget juga. (Beralih ke bahasa Indonesia)"):
+        with (
+            patch("moka.webresearch.research", return_value=None),
+            patch("moka.client.ask", return_value="Ma, saya capek banget juga. (Beralih ke bahasa Indonesia)"),
+        ):
             reply = orchestrator.chat("Aku capek banget sama keadaan ini, hiks")
         self.assertIn("melelahkan", reply)
         self.assertNotIn("bantu", reply.lower())
+
+    def test_chat_searches_web_summarizes_and_saves_needed_info(self):
+        found = {
+            "query": "sejarah monas",
+            "text": "[Monumen Nasional]\nMonumen Nasional dibangun tahun 1961 dan tingginya 132 meter.",
+            "sources": ["https://id.wikipedia.org/wiki/Monumen_Nasional"],
+        }
+        saved = {}
+
+        def fake_index(text, source):
+            saved.update(text=text, source=source)
+            return 1, "/local/knowledge.sqlite"
+
+        with (
+            patch("moka.webresearch.research", return_value=found) as research,
+            patch("moka.rag.index_text", side_effect=fake_index),
+            patch("moka.client.ask", return_value=(
+                "Monumen Nasional dibangun tahun 1961 dan tingginya 132 meter."
+            )) as ask,
+        ):
+            reply = orchestrator.chat("Ceritain dong sejarah Monas")
+        research.assert_called_once()
+        self.assertEqual(research.call_args.kwargs.get("save"), False)
+        system = ask.call_args.kwargs["system"]
+        self.assertIn("Hasil pencarian web", system)
+        self.assertIn("132 meter", system)
+        self.assertIn("132 meter", reply)
+        self.assertIn("sejarah monas", saved["text"])
+        self.assertIn("Monumen Nasional dibangun", saved["text"])
+        self.assertIn("ringkasan-web:", saved["source"])
+        self.assertIn("wikipedia.org", saved["source"])
+
+    def test_chat_does_not_save_web_refusal_or_invented_number(self):
+        found = {
+            "query": "Monas",
+            "text": "Monumen Nasional setinggi 132 meter.",
+            "sources": ["https://id.wikipedia.org/wiki/Monumen_Nasional"],
+        }
+        with (
+            patch("moka.webresearch.research", return_value=found),
+            patch("moka.rag.index_text") as index,
+            patch("moka.client.ask", return_value=(
+                "Maaf, saya tidak memiliki data yang tepat tentang Monas."
+            )),
+        ):
+            orchestrator.chat("Ceritain dong tentang Monas")
+        index.assert_not_called()
+        with (
+            patch("moka.webresearch.research", return_value=found),
+            patch("moka.rag.index_text") as index,
+            patch("moka.client.ask", return_value=(
+                "Monumen Nasional setinggi 132 meter dibangun tahun 1795."
+            )),
+        ):
+            orchestrator.chat("Ceritain dong tentang Monas")
+        index.assert_not_called()
+
+    def test_chat_web_search_can_be_disabled_for_tests_or_offline(self):
+        with (
+            patch.dict("os.environ", {"MOKA_CHAT_WEB": "0"}, clear=True),
+            patch("moka.webresearch.research") as research,
+            patch("moka.client.ask", return_value="Hai juga, Ma. Ada cerita seru?"),
+        ):
+            orchestrator.chat("Ceritain dong sejarah Monas")
+        research.assert_not_called()
 
     def test_failed_chat_returns_empty_response_for_shared_entrypoint(self):
         with patch("moka.orchestrator.chat", return_value=""):

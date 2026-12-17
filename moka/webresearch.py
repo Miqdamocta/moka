@@ -24,11 +24,11 @@ from .client import MokaError
 
 TIMEOUT = 7
 USER_AGENT = (
-    "moka-local-assistant/1.0 (personal assistant on a single phone; "
-    "contact: local user) python-urllib"
+    "MokaAgent/1.0 (https://github.com/Miqdamocta/moka-agent; "
+    "local AI assistant on a single phone) python-urllib"
 )
 MAX_PAGE_BYTES = 1_000_000
-_COOLDOWN_UNTIL = 0.0
+_HOST_COOLDOWN: dict[str, float] = {}
 
 
 class _PageText(HTMLParser):
@@ -128,10 +128,12 @@ def fetch_page(url: str) -> dict:
 _STOPWORDS = {
     "yang", "dan", "di", "ke", "dari", "untuk", "pada", "dengan", "ini", "itu",
     "adalah", "ialah", "apa", "siapa", "berapa", "kapan", "mana", "mengapa",
-    "kenapa", "bagaimana", "gimana", "apakah", "kah", "sih", "dong", "ya",
-    "aja", "gak", "tidak", "kg", "km", "cm", "mm", "usd",
+    "kenapa", "bagaimana", "gimana", "apakah", "kah", "sih", "dong", "deh", "ya",
+    "aja", "gak", "nggak", "tidak", "kg", "km", "cm", "mm", "usd",
     "idr", "dolar", "rupiah", "the", "of", "and", "to", "in", "is", "are", "was",
     "were", "what", "who", "which", "how", "why", "when", "where", "a", "an",
+    "ceritain", "ceritakan", "tentang", "mengenai", "soal", "aku", "kamu",
+    "saya", "moka", "tolong", "coba", "mau", "pengen", "ingin", "bisa", "kak",
 }
 _RECENCY_QUERY = re.compile(
     r"\b(sekarang|kini|saat ini|terbaru|terkini|current|now|today|20\d\d)\b",
@@ -153,10 +155,11 @@ _LIVE_NUMBER_RE = re.compile(
 
 
 def _get(url: str) -> str:
-    global _COOLDOWN_UNTIL
+    global _HOST_COOLDOWN
     import time
 
-    if time.time() < _COOLDOWN_UNTIL:
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if time.time() < _HOST_COOLDOWN.get(host, 0.0):
         return ""
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json, text/plain, */*"}
     if "api.coingecko.com" in url:
@@ -168,9 +171,15 @@ def _get(url: str) -> str:
                 return ""
             return resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
-        # Jangan membanjiri layanan publik setelah ditolak.
+        # Jangan membanjiri layanan publik setelah ditolak; limit per host saja
+        # supaya Wikipedia yang sibuk tidak memblokir Google News/CoinGecko.
         if exc.code in {429, 403}:
-            _COOLDOWN_UNTIL = time.time() + 300
+            retry = exc.headers.get("Retry-After") if exc.headers else None
+            try:
+                delay = max(5, min(int(retry), 60))
+            except (TypeError, ValueError):
+                delay = 30
+            _HOST_COOLDOWN[host] = time.time() + delay
         return ""
     except (OSError, ValueError):
         return ""
@@ -187,6 +196,9 @@ _META_WORDS = {
     "tuliskan", "hanya", "saja", "singkat", "pendek", "kalimat", "kata",
     "contoh", "kartu", "latihan", "kuis", "pertanyaan", "tolong", "mohon",
     "dua", "tiga", "empat", "satu", "lima", "boleh", "coba",
+    "ceritain", "ceritakan", "dong", "sih", "deh", "tentang", "mengenai",
+    "soal", "aku", "kamu", "saya", "moka", "mau", "pengen", "ingin", "bisa",
+    "gak", "nggak", "kak",
 }
 _SPLIT_AT = re.compile(
     r"\b(?:jawab|jawaban|sebutkan|jelaskan|lengkapi|berikan|tuliskan)\b",
@@ -323,11 +335,37 @@ def _wiki_page(title: str, lang: str) -> dict | None:
 
 
 def wiki_search(query: str, lang: str) -> list[dict]:
+    # Satu request saja (search + extract sekaligus) agar tidak kena rate limit
+    # Wikipedia saat setiap chat memicu pencarian web.
+    url = (
+        f"https://{lang}.wikipedia.org/w/api.php?action=query&generator=search"
+        f"&gsrsearch={urllib.parse.quote(query)}&gsrlimit=3"
+        f"&prop=extracts&explaintext=1&exintro=1&exlimit=max&format=json"
+    )
+    raw = _get(url)
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return []
+    ordered = sorted(
+        data.get("query", {}).get("pages", {}).values(),
+        key=lambda page: page.get("index", 99),
+    )
     pages: list[dict] = []
-    for title in _wiki_titles(query, lang):
-        page = _wiki_page(title, lang)
-        if page and len(page["text"]) > 40:
-            pages.append(page)
+    for page in ordered:
+        extract = strip_tags(page.get("extract") or "")
+        if not extract or len(extract) <= 40:
+            continue
+        name = page.get("title") or ""
+        if not name:
+            continue
+        pages.append({
+            "title": name,
+            "text": extract,
+            "url": f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(name.replace(' ', '_'))}",
+        })
     return pages
 
 

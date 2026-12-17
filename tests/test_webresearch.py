@@ -102,10 +102,12 @@ def test_normal_fact_search_uses_wikipedia_not_news(monkeypatch):
 
     def fake_get(url):
         calls.append(url)
-        if "list=search" in url:
-            return '{"query":{"search":[{"title":"Monumen Nasional"}]}}'
-        if "titles=" in url and "Monumen" in url:
-            return '{"query":{"pages":{"1":{"title":"Monumen Nasional","extract":"Monumen Nasional adalah monumen setinggi 132 meter (433 kaki), terletak di Jakarta."}}}}'
+        if "generator=search" in url:
+            return (
+                '{"query":{"pages":{"1":{"index":1,"title":"Monumen Nasional",'
+                '"extract":"Monumen Nasional adalah monumen setinggi 132 meter '
+                '(433 kaki), terletak di Jakarta."}}}}'
+            )
         return ""
 
     monkeypatch.setattr("moka.webresearch._get", fake_get)
