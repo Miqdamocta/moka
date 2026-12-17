@@ -42,7 +42,7 @@ def cmd_index(args) -> int:
 def cmd_lessons(args) -> int:
     existing = {item["text"] for item in rag.list_memories(500)}
     added = 0
-    for row in _load(LESSONS):
+    for row in _load(Path(args.file)):
         messages = row.get("messages") or []
         if len(messages) < 2:
             continue
@@ -53,20 +53,33 @@ def cmd_lessons(args) -> int:
             continue
         rag.remember(text, args.category)
         added += 1
-    print(f"added {added} coding lessons as category '{args.category}'")
+    print(f"added {added} lessons as category '{args.category}'")
     return 0
 
 
 def cmd_eval(args) -> int:
     from moka.client import ask
 
-    rows = _load(EVAL)
+    rows = _load(Path(args.file))
     passed = 0
     for row in rows:
         prompt = row["prompt"]
-        reply = ask(prompt, model=args.model, max_tokens=200, use_memories=True)
+        system = (
+            "Kamu Moka, asisten AI lokal di perangkat Mama. Jawab jujur dan "
+            "singkat dalam bahasa Indonesia. Kalau tidak tahu, bilang belum tahu; "
+            "jangan mengarang fakta atau angka."
+        )
+        reply = ask(
+            prompt, model=args.model, max_tokens=200,
+            system=system, use_memories=True,
+        )
         lowered = reply.lower()
-        ok = all(term.lower() in lowered for term in row.get("must_include", []))
+        required = [term.lower() for term in row.get("must_include", [])]
+        any_of = [term.lower() for term in row.get("must_include_any", [])]
+        forbidden = [term.lower() for term in row.get("must_not_include", [])]
+        ok = all(term in lowered for term in required)
+        ok = ok and (not any_of or any(term in lowered for term in any_of))
+        ok = ok and not any(term in lowered for term in forbidden)
         passed += int(ok)
         print(("PASS" if ok else "FAIL"), prompt)
         if not ok and args.verbose:
@@ -83,12 +96,14 @@ def main() -> int:
     index.add_argument("path")
     index.set_defaults(func=cmd_index)
 
-    lessons = sub.add_parser("lessons", help="save coding examples as memories")
+    lessons = sub.add_parser("lessons", help="save examples as memories")
     lessons.add_argument("--category", default="coding")
+    lessons.add_argument("--file", default=str(LESSONS))
     lessons.set_defaults(func=cmd_lessons)
 
-    evaluate = sub.add_parser("eval", help="run the fixed coding eval")
+    evaluate = sub.add_parser("eval", help="run a fixed eval set")
     evaluate.add_argument("--model", default="instruct")
+    evaluate.add_argument("--file", default=str(EVAL))
     evaluate.add_argument("-v", "--verbose", action="store_true")
     evaluate.set_defaults(func=cmd_eval)
 
