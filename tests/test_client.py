@@ -461,5 +461,60 @@ class RouterPrivacyTests(unittest.TestCase):
         end_headers.assert_called_once()
 
 
+class RagEfficiencyTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.db_path = rag.DB_PATH
+        rag.DB_PATH = Path(self.tempdir.name) / "moka-eff.sqlite3"
+        rag._SEARCH_CACHE.update(key=None, rows=[], matrix=None)
+
+    def tearDown(self):
+        rag.DB_PATH = self.db_path
+        rag._SEARCH_CACHE.update(key=None, rows=[], matrix=None)
+        self.tempdir.cleanup()
+
+    def test_search_cache_refreshes_after_new_chunks(self):
+        db = rag._connect()
+        try:
+            db.execute(
+                "INSERT INTO chunks(source,digest,part,text,vector) VALUES(?,?,?,?,?)",
+                ("first.txt", "1", 0, "first", rag._pack_vector([1.0, 0.0])),
+            )
+            db.commit()
+        finally:
+            db.close()
+        with patch.object(rag, "embed", return_value=[1.0, 0.0]):
+            self.assertEqual(rag.search("q", 2)[0]["source"], "first.txt")
+            db = rag._connect()
+            try:
+                db.execute(
+                    "INSERT INTO chunks(source,digest,part,text,vector) VALUES(?,?,?,?,?)",
+                    ("second.txt", "2", 0, "second", rag._pack_vector([1.0, 0.0])),
+                )
+                db.commit()
+            finally:
+                db.close()
+            sources = [row["source"] for row in rag.search("q", 2)]
+        self.assertIn("second.txt", sources)
+
+    def test_search_with_memories_embeds_query_once(self):
+        with patch.object(rag, "embed", return_value=[1.0, 0.0]) as embed:
+            rag.remember("pref", "preference")
+            db = rag._connect()
+            try:
+                db.execute(
+                    "INSERT INTO chunks(source,digest,part,text,vector) VALUES(?,?,?,?,?)",
+                    ("doc.txt", "1", 0, "doc", rag._pack_vector([1.0, 0.0])),
+                )
+                db.commit()
+            finally:
+                db.close()
+            embed.reset_mock()
+            hits, memories = rag.search_with_memories("query", 2, 2)
+        self.assertEqual(embed.call_count, 1)
+        self.assertTrue(hits)
+        self.assertTrue(memories)
+
+
 if __name__ == "__main__":
     unittest.main()

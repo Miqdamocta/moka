@@ -11,6 +11,7 @@ from __future__ import annotations
 import html
 import ipaddress
 import json
+import os
 import re
 import socket
 import urllib.parse
@@ -29,6 +30,9 @@ USER_AGENT = (
 )
 MAX_PAGE_BYTES = 1_000_000
 _HOST_COOLDOWN: dict[str, float] = {}
+_GET_CACHE: dict[str, tuple[float, str]] = {}
+_GET_CACHE_TTL = float(os.environ.get("MOKA_WEB_CACHE_TTL", "300"))
+_GET_CACHE_MAX = 64
 
 
 class _PageText(HTMLParser):
@@ -159,17 +163,26 @@ def _get(url: str) -> str:
     import time
 
     host = urllib.parse.urlsplit(url).hostname or ""
-    if time.time() < _HOST_COOLDOWN.get(host, 0.0):
+    now = time.time()
+    if now < _HOST_COOLDOWN.get(host, 0.0):
         return ""
+    live_price = "coingecko.com" in url
+    if _GET_CACHE_TTL > 0 and not live_price:
+        cached = _GET_CACHE.get(url)
+        if cached and now - cached[0] < _GET_CACHE_TTL:
+            return cached[1]
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json, text/plain, */*"}
-    if "api.coingecko.com" in url:
-        headers["x-cg-demo-api-key"] = ""
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
             if resp.status != 200:
                 return ""
-            return resp.read().decode("utf-8", "replace")
+            body = resp.read().decode("utf-8", "replace")
+            if _GET_CACHE_TTL > 0 and not live_price and body:
+                if len(_GET_CACHE) >= _GET_CACHE_MAX:
+                    _GET_CACHE.pop(next(iter(_GET_CACHE)))
+                _GET_CACHE[url] = (now, body)
+            return body
     except urllib.error.HTTPError as exc:
         # Jangan membanjiri layanan publik setelah ditolak; limit per host saja
         # supaya Wikipedia yang sibuk tidak memblokir Google News/CoinGecko.
@@ -405,9 +418,18 @@ def research(query: str, *, save: bool = True) -> dict | None:
     if live_price_query:
         id_pages, en_pages, news = [], [], []
     else:
-        id_pages = wiki_search(query, "id")
+        wants_news = bool(_RECENCY_QUERY.search(query))
+        if wants_news:
+            # Wikipedia (id) and Google News are independent: fetch concurrently.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                id_future = pool.submit(wiki_search, query, "id")
+                news_future = pool.submit(news_search, query)
+                id_pages = id_future.result()
+                news = news_future.result()
+        else:
+            id_pages = wiki_search(query, "id")
+            news = []
         en_pages = wiki_search(query, "en") if not id_pages else []
-        news = news_search(query) if _RECENCY_QUERY.search(query) else []
 
     entries: list[dict] = []
     wiki = id_pages or en_pages

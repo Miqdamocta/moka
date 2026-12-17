@@ -97,6 +97,34 @@ def test_live_price_does_not_fall_back_to_stale_headlines(monkeypatch):
     assert result is None
 
 
+def test_get_caches_repeated_requests(monkeypatch):
+    from moka import webresearch
+
+    calls = []
+
+    class Response(io.BytesIO):
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            self.close()
+
+    def fake_urlopen(request, timeout=0):
+        calls.append(request.full_url)
+        return Response(b'{"ok": true}')
+
+    monkeypatch.setattr("moka.webresearch.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr(webresearch, "_GET_CACHE", {})
+    monkeypatch.setattr(webresearch, "_GET_CACHE_TTL", 300.0)
+    monkeypatch.setattr(webresearch, "_HOST_COOLDOWN", {})
+    url = "https://id.wikipedia.org/w/api.php?action=query&list=search&srsearch=x"
+    assert webresearch._get(url) == '{"ok": true}'
+    assert webresearch._get(url) == '{"ok": true}'
+    assert calls == [url]
+
+
 def test_normal_fact_search_uses_wikipedia_not_news(monkeypatch):
     calls = []
 

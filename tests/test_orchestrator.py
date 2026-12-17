@@ -143,6 +143,27 @@ class ReplyFormattingTests(unittest.TestCase):
             orchestrator.chat("Ceritain dong sejarah Monas")
         research.assert_not_called()
 
+    def test_personal_chat_skips_web_search_even_when_enabled(self):
+        with (
+            patch("moka.webresearch.research") as research,
+            patch("moka.client.ask", return_value="Aku dengerin, Ma."),
+        ):
+            orchestrator.chat("Aku capek banget hari ini, hiks")
+        research.assert_not_called()
+
+    def test_persona_cache_refreshes_when_file_changes(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "persona.md")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("persona satu")
+            with patch.dict("os.environ", {"MOKA_PERSONA": path}):
+                self.assertEqual(orchestrator.persona(), "persona satu")
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write("persona dua yang lebih panjang")
+                self.assertEqual(orchestrator.persona(), "persona dua yang lebih panjang")
+
     def test_failed_chat_returns_empty_response_for_shared_entrypoint(self):
         with patch("moka.orchestrator.chat", return_value=""):
             kind, text = orchestrator.respond("Apa kabar?")

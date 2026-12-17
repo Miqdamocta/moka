@@ -289,17 +289,30 @@ def _port_open(port: int) -> bool:
         return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
+_PERSONA_CACHE: dict = {"key": None, "text": None}
+
+
 def _persona() -> str | None:
-    """Load the shared persona file (MOKA_PERSONA or ~/.config/moka/persona.md)."""
+    """Load the shared persona file, cached until path/mtime/size changes."""
     path = os.environ.get("MOKA_PERSONA") or os.path.expanduser(
         "~/.config/moka/persona.md"
     )
     try:
+        stat = os.stat(path)
+        key = (path, stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        _PERSONA_CACHE.update(key=None, text=None)
+        return None
+    if _PERSONA_CACHE["key"] == key:
+        return _PERSONA_CACHE["text"]
+    try:
         with open(path, encoding="utf-8") as fh:
             text = fh.read().strip()
     except OSError:
-        return None
-    return text or None
+        text = ""
+    text = text or None
+    _PERSONA_CACHE.update(key=key, text=text)
+    return text
 
 
 _PROJECT_RE = re.compile(
@@ -485,10 +498,12 @@ def tool_ask(args: dict) -> dict:
         )
     system = _persona()
     local_context = ""
+    memories: list[dict] = []
     try:
-        from .rag import search
+        from .rag import search_with_memories
 
-        hits = [hit for hit in search(prompt, 10) if hit["score"] >= 0.78]
+        hits, memories = search_with_memories(prompt, 10, 8)
+        hits = [hit for hit in hits if hit["score"] >= 0.78]
     except (MokaError, OSError, ValueError):
         hits = []
     context = ""
@@ -530,14 +545,12 @@ def tool_ask(args: dict) -> dict:
         # Learned lessons live in memories, not indexed documents. A concise lesson
         # that names the asked term beats a long, loosely related document chunk.
         try:
-            from .rag import search_memories
-
             lesson_terms = {
                 word for word in re.findall(r"\w{4,}", prompt.lower())
                 if word not in _MEMORY_STOPWORDS
             }
             scored = []
-            for item in search_memories(prompt, limit=8):
+            for item in memories:
                 overlap = len(lesson_terms & set(re.findall(r"\w{4,}", item["text"].lower())))
                 if overlap:
                     scored.append((overlap, item["score"], item))

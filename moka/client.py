@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import http.client
 import json
 import os
 import shutil
@@ -14,11 +15,13 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Iterator
+from urllib.parse import urlsplit
 
 
 def _env(suffix: str, default=None):
@@ -84,6 +87,7 @@ PRIO = _env("PRIO", "-1")
 CPUS = _env("CPUS", "6,7")
 
 _START_TIMEOUT = float(_env("START_TIMEOUT", "120"))
+_HEALTH_TTL = float(_env("HEALTH_TTL", "3"))
 
 
 class MokaError(RuntimeError):
@@ -120,16 +124,65 @@ def _model_path(model: str) -> Path:
     return path
 
 
-def _post(url: str, payload: dict, timeout: float) -> dict:
-    data = json.dumps(payload).encode()
-    req = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}
-    )
+_CONN_POOL: dict[tuple[str, int], tuple[http.client.HTTPConnection, threading.Lock]] = {}
+_CONN_POOL_LOCK = threading.Lock()
+
+
+def _http_conn(host: str, port: int):
+    key = (host, port)
+    with _CONN_POOL_LOCK:
+        entry = _CONN_POOL.get(key)
+        if entry is None:
+            entry = (http.client.HTTPConnection(host, port, timeout=30), threading.Lock())
+            _CONN_POOL[key] = entry
+        return entry
+
+
+def _drop_conn(host: str, port: int, conn: http.client.HTTPConnection) -> None:
+    with _CONN_POOL_LOCK:
+        entry = _CONN_POOL.get((host, port))
+        if entry and entry[0] is conn:
+            _CONN_POOL.pop((host, port), None)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read())
-    except urllib.error.URLError as exc:
-        raise MokaError(f"request failed: {exc}") from exc
+        conn.close()
+    except Exception:
+        pass
+
+
+def _post(url: str, payload: dict, timeout: float) -> dict:
+    """POST JSON over a keep-alive connection, retrying once if it was stale."""
+    data = json.dumps(payload).encode()
+    parts = urlsplit(url)
+    host = parts.hostname or "127.0.0.1"
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    last_error: Exception | None = None
+    for attempt in range(2):
+        conn, lock = _http_conn(host, port)
+        with lock:
+            try:
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+                conn.request(
+                    "POST", path, body=data,
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                body = resp.read()
+                if resp.status >= 400:
+                    raise MokaError(f"request failed: HTTP {resp.status}")
+                return json.loads(body)
+            except MokaError:
+                raise
+            except (http.client.HTTPException, OSError, ValueError) as exc:
+                last_error = exc
+                _drop_conn(host, port, conn)
+                if isinstance(exc, TimeoutError) or attempt == 1:
+                    break
+    raise MokaError(f"request failed: {last_error}") from last_error
 
 
 class Server:
@@ -154,6 +207,7 @@ class Server:
         self.log_path = TMPDIR / f"moka_{port}.log"
         self.pid_path = TMPDIR / f"moka_{port}.pid"
         self.model_path = TMPDIR / f"moka_{port}.model"
+        self._healthy_until = 0.0
 
     # -- lifecycle -------------------------------------------------
     def _healthy(self) -> bool:
@@ -203,6 +257,8 @@ class Server:
             return self._spawn_unlocked()
 
     def _spawn_unlocked(self) -> bool:
+        if time.monotonic() < self._healthy_until:
+            return False
         pid = self._recorded_pid()
         if pid and _alive(pid):
             try:
@@ -210,14 +266,18 @@ class Server:
             except OSError:
                 recorded = ""
             if recorded in {"", self.model} and self._healthy():
+                self._healthy_until = time.monotonic() + _HEALTH_TTL
                 return False
             # Reap stale/unhealthy instances or a pidfile for another model.
+            self._healthy_until = 0.0
             self._kill_recorded()
             time.sleep(0.5)
         if self._healthy():
             if self.proc is not None:
+                self._healthy_until = time.monotonic() + _HEALTH_TTL
                 return False  # server kita sendiri
             if self._serving_our_model():
+                self._healthy_until = time.monotonic() + _HEALTH_TTL
                 return False
             if self._recorded_pid():
                 self._kill_recorded()
@@ -256,6 +316,7 @@ class Server:
         deadline = time.time() + _START_TIMEOUT
         while time.time() < deadline:
             if self._healthy():
+                self._healthy_until = time.monotonic() + _HEALTH_TTL
                 # A duplicate that grabbed the port just before us must go.
                 # Only trust self.proc if it is still running: if our child
                 # lost the bind race and exited, the live server is someone
@@ -280,6 +341,7 @@ class Server:
             return ""
 
     def stop(self) -> None:
+        self._healthy_until = 0.0
         proc = self.proc
         if proc and proc.poll() is None:
             proc.terminate()

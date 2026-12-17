@@ -81,8 +81,14 @@ def _port_open(port: int) -> bool:
         return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
+_EMBEDDER_READY = False
+_SEARCH_CACHE: dict = {"key": None, "rows": [], "matrix": None}
+
+
 def _start_embedder() -> None:
+    global _EMBEDDER_READY
     if _port_open(EMBED_PORT):
+        _EMBEDDER_READY = True
         return
     # No listener: anything still named llama-server on this port crashed
     # without exiting and would otherwise linger forever holding memory.
@@ -116,6 +122,7 @@ def _start_embedder() -> None:
     deadline = time.monotonic() + float(_env("EMBED_START_TIMEOUT", "90"))
     while time.monotonic() < deadline:
         if _port_open(EMBED_PORT):
+            _EMBEDDER_READY = True
             return
         if proc.poll() is not None:
             break
@@ -132,7 +139,7 @@ def _start_embedder() -> None:
 
 
 def embed(text: str, *, query: bool = False) -> list[float]:
-    _start_embedder()
+    global _EMBEDDER_READY
     # E5 models expect these prefixes for retrieval.
     value = ("query: " if query else "passage: ") + text
     payload = json.dumps({"input": value, "model": "multilingual-e5-small"}).encode()
@@ -143,12 +150,17 @@ def embed(text: str, *, query: bool = False) -> list[float]:
     )
     last_error = None
     for attempt in range(5):
+        if not _EMBEDDER_READY:
+            _start_embedder()
         try:
             with urllib.request.urlopen(req, timeout=60) as response:
                 data = json.loads(response.read())
             return data["data"][0]["embedding"]
         except (urllib.error.URLError, KeyError, IndexError, ValueError) as exc:
             last_error = exc
+            if isinstance(exc, urllib.error.URLError):
+                # The server may have restarted between calls: re-check port once.
+                _EMBEDDER_READY = False
             if isinstance(exc, urllib.error.HTTPError) and exc.code not in (429, 502, 503, 504):
                 break
             time.sleep(0.4 * (attempt + 1))
@@ -312,42 +324,92 @@ def index_path(path: str, *, replace: bool = True) -> tuple[int, str]:
     return indexed, str(DB_PATH)
 
 
-def search(query: str, limit: int = 5) -> list[dict]:
+def _db_signature() -> tuple:
+    """Cheap change detector for SQLite + WAL files (cache invalidation key)."""
+    paths = [DB_PATH, Path(str(DB_PATH) + "-wal")]
+    signature = []
+    for path in paths:
+        try:
+            stat = path.stat()
+            signature.append((str(path), stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            signature.append((str(path), 0, 0))
+    return tuple(signature)
+
+
+def _cached_rows() -> tuple[list[tuple], object | None]:
+    """Load chunk rows once per DB version; cache a normalized numpy matrix if possible."""
+    key = _db_signature()
+    if _SEARCH_CACHE.get("key") == key:
+        return _SEARCH_CACHE["rows"], _SEARCH_CACHE["matrix"]
+
+    db = _connect()
+    try:
+        rows = db.execute("SELECT source,part,text,vector FROM chunks").fetchall()
+    finally:
+        db.close()
+
+    matrix = None
+    if len(rows) >= NUMPY_SEARCH_THRESHOLD:
+        try:
+            import numpy as np
+
+            raw_vectors = [row[3] for row in rows]
+            if all(raw.startswith(_VECTOR_MAGIC) for raw in raw_vectors):
+                payloads = [raw[len(_VECTOR_MAGIC):] for raw in raw_vectors]
+                if payloads and len({len(p) for p in payloads}) == 1:
+                    dimension = len(payloads[0]) // 4
+                    if dimension and len(payloads[0]) == dimension * 4:
+                        matrix = np.frombuffer(
+                            b"".join(payloads), dtype="<f4"
+                        ).reshape(-1, dimension).astype(np.float32, copy=True)
+                        norms = np.sqrt(np.einsum("ij,ij->i", matrix, matrix))
+                        norms[norms == 0] = 1.0
+                        matrix /= norms[:, None]
+        except Exception:
+            matrix = None
+
+    _SEARCH_CACHE.update(key=key, rows=rows, matrix=matrix)
+    return rows, matrix
+
+
+def search(query: str, limit: int = 5, qvec: list[float] | None = None) -> list[dict]:
     query = query.strip()
     if not query:
         raise MokaError("query is required")
     limit = max(1, min(int(limit), 10))
-    qvec = embed(query, query=True)
+    if qvec is None:
+        qvec = embed(query, query=True)
     qnorm = math.sqrt(sum(v * v for v in qvec)) or 1.0
-    db = _connect()
-    try:
-        cursor = db.execute("SELECT source,part,text,vector FROM chunks")
-        top = []
-        position = 0
-        while rows := cursor.fetchmany(max(1, NUMPY_BATCH_SIZE)):
-            scores = _numpy_batch_scores([row[3] for row in rows], qvec)
-            if scores is None:
-                scores = []
-                for row in rows:
-                    vec = _unpack_vector(row[3])
-                    dot = sum(a * b for a, b in zip(qvec, vec))
-                    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
-                    scores.append(dot / (qnorm * norm))
-            for row, score in zip(rows, scores):
-                result = {
-                    "source": row[0],
-                    "part": row[1],
-                    "text": row[2],
-                    "score": score,
-                }
-                entry = (score, -position, result)
-                if len(top) < limit:
-                    heapq.heappush(top, entry)
-                elif entry[:2] > top[0][:2]:
-                    heapq.heapreplace(top, entry)
-                position += 1
-    finally:
-        db.close()
+    rows, matrix = _cached_rows()
+    if matrix is not None and getattr(matrix, "shape", (0,))[-1] == len(qvec):
+        import numpy as np
+
+        query_array = np.asarray(qvec, dtype=np.float32)
+        scores = (matrix @ query_array / qnorm).tolist()
+    else:
+        scores = None
+    top = []
+    position = 0
+    for position, row in enumerate(rows):
+        if scores is not None:
+            score = scores[position]
+        else:
+            vec = _unpack_vector(row[3])
+            dot = sum(a * b for a, b in zip(qvec, vec))
+            norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+            score = dot / (qnorm * norm)
+        result = {
+            "source": row[0],
+            "part": row[1],
+            "text": row[2],
+            "score": score,
+        }
+        entry = (score, -position, result)
+        if len(top) < limit:
+            heapq.heappush(top, entry)
+        elif entry[:2] > top[0][:2]:
+            heapq.heapreplace(top, entry)
     top.sort(reverse=True)
     return [entry[2] for entry in top]
 
@@ -428,7 +490,8 @@ def list_memories(limit: int = 100) -> list[dict]:
         db.close()
 
 
-def search_memories(query: str, limit: int = 5) -> list[dict]:
+def search_memories(query: str, limit: int = 5,
+                    qvec: list[float] | None = None) -> list[dict]:
     query = query.strip()
     if not query:
         return []
@@ -442,7 +505,8 @@ def search_memories(query: str, limit: int = 5) -> list[dict]:
         ).fetchall()
     finally:
         db.close()
-    qvec = embed(query, query=True)
+    if qvec is None:
+        qvec = embed(query, query=True)
     qnorm = math.sqrt(sum(v * v for v in qvec)) or 1.0
     results = []
     batch_size = max(1, NUMPY_BATCH_SIZE)
@@ -463,6 +527,19 @@ def search_memories(query: str, limit: int = 5) -> list[dict]:
         )
     results.sort(key=lambda item: item["score"], reverse=True)
     return results[:max(1, min(int(limit), 10))]
+
+
+def search_with_memories(query: str, chunk_limit: int = 5,
+                         memory_limit: int = 5) -> tuple[list[dict], list[dict]]:
+    """Run chunk + memory retrieval with a single query embedding."""
+    query = query.strip()
+    if not query:
+        raise MokaError("query is required")
+    qvec = embed(query, query=True)
+    return (
+        search(query, chunk_limit, qvec=qvec),
+        search_memories(query, memory_limit, qvec=qvec),
+    )
 
 
 def forget_memory(memory_id: int) -> bool:
