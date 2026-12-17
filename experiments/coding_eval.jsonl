@@ -1,0 +1,16 @@
+{"prompt":"Buat commit message untuk menambah tes pada modul RAG.","must_include":["test"]}
+{"prompt":"Apa penyebab ModuleNotFoundError di Python?","must_include":["modul"]}
+{"prompt":"Tulis fungsi Python is_palindrome.","must_include":["def", "return"]}
+{"prompt":"Apa bedanya list dan tuple?","must_include":["mutable", "immutable"]}
+{"prompt":"Bagaimana membaca file JSON di Python?","must_include":["json"]}
+{"prompt":"Jelaskan error Git: fatal: not a git repository.","must_include":["repo"]}
+{"prompt":"Kenapa if x = 1 error?","must_include":["=="]}
+{"prompt":"Buat test untuk fungsi tambah(a, b).","must_include":["assert"]}
+{"prompt":"Apa itu variabel?","must_include":["nilai"]}
+{"prompt":"Sebutkan satu cara menghindari kode berulang.","must_include":["loop", "fungsi"]}
+{"prompt":"Apa fungsi try/except di Python?","must_include":["error", "exception"]}
+{"prompt":"Buat pesan error ramah untuk input nama kosong.","must_include":["nama"]}
+{"prompt":"Apa itu commit di Git?","must_include":["perubahan"]}
+{"prompt":"Jelaskan singkat apa itu fungsi.","must_include":["blok", "kode"]}
+{"prompt":"Buat contoh docstring satu baris untuk fungsi luas_persegi.","must_include":["luas"]}
+{"prompt":"Sebutkan langkah pertama saat debugging error.","must_include":["pesan error", "baca"]}
