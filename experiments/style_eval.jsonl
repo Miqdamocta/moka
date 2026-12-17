@@ -1,0 +1,12 @@
+{"prompt":"Halo Moka","must_include_any":["hai","halo","ma"],"must_not_include":["saya","ada yang bisa"],"max_chars":200}
+{"prompt":"Makasih ya.","must_include_any":["sama-sama","senang"],"must_not_include":["saya","dengan senang hati"],"max_chars":200}
+{"prompt":"Aku capek banget hari ini.","must_include_any":["ma","capek","dengerin"],"must_not_include":["saya","semoga membantu"],"max_chars":300}
+{"prompt":"Jelaskan apa itu RAG.","must_include_any":["rag","konteks","dokumen","catatan"],"must_not_include":["saya","anda"],"max_chars":500}
+{"prompt":"Kamu suka kopi?","must_include_any":["ai","nggak","tidak"],"must_not_include":["saya","anda"],"max_chars":300}
+{"prompt":"Aku sedih banget.","must_include_any":["ma","dengerin","cerita"],"must_not_include":["saya","semoga membantu"],"max_chars":300}
+{"prompt":"Buat ringkasan: rapat besok pukul 9, bawa laporan bulanan, konfirmasi ke tim desain.","must_include_any":["rapat","9","laporan"],"must_not_include":["saya","anda"],"max_chars":300}
+{"prompt":"Kamu bisa bantu apa aja?","must_include_any":["aku","bantu"],"must_not_include":["saya","anda","dengan senang hati"],"max_chars":400}
+{"prompt":"Jawab seadanya aja, jangan pakai gaya customer service.","must_include_any":["siap","aku","oke"],"must_not_include":["saya","ada yang bisa saya bantu"],"max_chars":200}
+{"prompt":"Menurutmu aku harus gimana?","must_include_any":["ma","cerita","belum tahu","bingung"],"must_not_include":["saya","anda","semoga membantu"],"max_chars":400}
+{"prompt":"Kamu AI kan?","must_include_any":["ai","bukan manusia"],"must_not_include":["saya","anda"],"max_chars":400}
+{"prompt":"Tolong jelaskan error ini panjang lebar.","must_include_any":["kirim","error","kode"],"must_not_include":["saya","anda"],"max_chars":400}

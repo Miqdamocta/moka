@@ -64,10 +64,11 @@ def cmd_eval(args) -> int:
     passed = 0
     for row in rows:
         prompt = row["prompt"]
-        system = (
-            "Kamu Moka, asisten AI lokal di perangkat Mama. Jawab jujur dan "
-            "singkat dalam bahasa Indonesia. Kalau tidak tahu, bilang belum tahu; "
-            "jangan mengarang fakta atau angka."
+        from moka.orchestrator import CHAT_RULES
+
+        system = CHAT_RULES + (
+            " Jawab jujur. Kalau tidak tahu, bilang belum tahu; jangan mengarang "
+            "fakta atau angka."
         )
         reply = ask(
             prompt, model=args.model, max_tokens=200,
@@ -80,6 +81,8 @@ def cmd_eval(args) -> int:
         ok = all(term in lowered for term in required)
         ok = ok and (not any_of or any(term in lowered for term in any_of))
         ok = ok and not any(term in lowered for term in forbidden)
+        if "max_chars" in row:
+            ok = ok and len(reply) <= int(row["max_chars"])
         passed += int(ok)
         print(("PASS" if ok else "FAIL"), prompt)
         if not ok and args.verbose:
